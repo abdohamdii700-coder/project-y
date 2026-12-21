@@ -284,6 +284,56 @@ def notify_telegram_payment(sub, user, image_bytes, mime_type):
     except Exception as err:
         print(f"Telegram notify error: {err}")
 
+_REVENUE_BUTTON_TEXT = 'إيرادات الموقع'
+
+_REVENUE_REPLY_KEYBOARD = {
+    'keyboard': [[{'text': _REVENUE_BUTTON_TEXT}]],
+    'resize_keyboard': True,
+    'is_persistent': True,
+}
+
+_REVENUE_INLINE_KEYBOARD = {
+    'inline_keyboard': [[{'text': 'تحديث الإيرادات', 'callback_data': 'revenue:refresh'}]]
+}
+
+def _build_revenue_report():
+    eg_tz = timezone(timedelta(hours=2))
+    now_eg = datetime.now(eg_tz)
+    today_start_eg = now_eg.replace(hour=0, minute=0, second=0, microsecond=0)
+    today_start_utc = today_start_eg.astimezone(timezone.utc)
+
+    approved_subs = PaymentSubmission.query.filter_by(status='approved').all()
+    today_total = 0.0
+    today_count = 0
+    all_time_total = 0.0
+    all_time_count = len(approved_subs)
+
+    for sub in approved_subs:
+        amt = float(sub.amount_egp) if (sub.amount_egp and sub.amount_egp > 0) else float(sub.expected_amount_egp or PAYMENT_PRICE_EGP)
+        all_time_total += amt
+        created = sub.created_at
+        if created is not None:
+            if created.tzinfo is None:
+                created = created.replace(tzinfo=timezone.utc)
+            if created >= today_start_utc:
+                today_total += amt
+                today_count += 1
+
+    pending_count = PaymentSubmission.query.filter(
+        PaymentSubmission.status.in_(['pending_review', 'flagged'])
+    ).count()
+    total_paid_users = User.query.filter_by(has_paid=True, is_admin=False).count()
+
+    return (
+        f"[CliniQ Ranking] تقرير الإيرادات\n"
+        f"التاريخ: {now_eg.strftime('%Y-%m-%d')} | الساعة: {now_eg.strftime('%H:%M')} (توقيت مصر)\n"
+        f"------------------------\n"
+        f"النهاردة: {today_total:g} ج.م ({today_count} مشترك)\n"
+        f"الإجمالي من الإيصالات: {all_time_total:g} ج.م ({all_time_count} إيصال مقبول)\n"
+        f"إجمالي الحسابات المفعلة: {total_paid_users} طالب\n"
+        f"إيصالات بانتظار المراجعة: {pending_count}"
+    )
+
 # ---------------------------------------------------------
 # 3B. AUTOMATIC AI PAYMENT VERIFICATION (PORTED FROM FAMILY MEDICINE QBANK)
 # ---------------------------------------------------------
@@ -3304,6 +3354,35 @@ def reset_password_with_token(token):
 def telegram_webhook():
     token, admin_chat_id = _telegram_config()
     update = request.get_json(silent=True) or {}
+
+    # 1. Handle incoming text messages (reply keyboard button & commands)
+    incoming = update.get('message')
+    if incoming and token and admin_chat_id:
+        from_id = str((incoming.get('from') or {}).get('id', ''))
+        chat_id = str((incoming.get('chat') or {}).get('id', ''))
+        text = str(incoming.get('text') or '').strip()
+
+        if from_id == str(admin_chat_id) or chat_id == str(admin_chat_id):
+            if text.startswith('/start') or text.startswith('/menu'):
+                _telegram_api_json('sendMessage', {
+                    'chat_id': chat_id,
+                    'text': 'تم تفعيل لوحة التحكم لبوت CliniQ Ranking.\nاضغط على زر "إيرادات الموقع" في الأسفل لعرض الإيرادات في أي وقت.',
+                    'reply_markup': _REVENUE_REPLY_KEYBOARD,
+                })
+            elif (
+                text == _REVENUE_BUTTON_TEXT
+                or text.startswith('/revenue')
+                or text.startswith('/stats')
+            ):
+                report = _build_revenue_report()
+                _telegram_api_json('sendMessage', {
+                    'chat_id': chat_id,
+                    'text': report,
+                    'reply_markup': _REVENUE_INLINE_KEYBOARD,
+                })
+        return jsonify({'ok': True}), 200
+
+    # 2. Handle inline button callbacks (approve/reject receipts & refresh revenue)
     cb = update.get('callback_query')
     if cb and token and admin_chat_id:
         cb_id = cb.get('id')
@@ -3318,6 +3397,19 @@ def telegram_webhook():
             return jsonify({'ok': True}), 200
 
         data = str(cb.get('data') or '')
+        if data == 'revenue:refresh':
+            report = _build_revenue_report()
+            if cb_id:
+                _telegram_api_json('answerCallbackQuery', {'callback_query_id': cb_id, 'text': 'تم تحديث الإيرادات'})
+            if chat_id and msg_id:
+                _telegram_api_json('editMessageText', {
+                    'chat_id': chat_id,
+                    'message_id': msg_id,
+                    'text': report,
+                    'reply_markup': _REVENUE_INLINE_KEYBOARD,
+                })
+            return jsonify({'ok': True}), 200
+
         if ':' in data:
             action, raw_id = data.split(':', 1)
             try:
@@ -3362,6 +3454,12 @@ def setup_telegram_webhook():
     webhook_url = _external_https_url('telegram_webhook')
     res = _telegram_api_json('setWebhook', {'url': webhook_url})
     if res and res.get('ok'):
+        _telegram_api_json('setMyCommands', {
+            'commands': [
+                {'command': 'start', 'description': 'إظهار زر إيرادات الموقع'},
+                {'command': 'revenue', 'description': 'عرض إيرادات اليوم والإجمالي'},
+            ]
+        })
         flash(f'Telegram webhook connected to {webhook_url}', 'success')
     else:
         desc = (res or {}).get('description', 'Request failed')
