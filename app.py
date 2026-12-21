@@ -1,8 +1,15 @@
 import os
 import re
 import io
+import json
+import time
 import base64
-from flask import Flask, render_template_string, request, redirect, url_for, flash, send_file
+import hashlib
+import urllib.request
+import urllib.error
+import secrets
+from datetime import datetime, timedelta, timezone
+from flask import Flask, render_template_string, request, redirect, url_for, flash, send_file, jsonify
 from flask_sqlalchemy import SQLAlchemy
 from flask_login import LoginManager, UserMixin, login_user, login_required, logout_user, current_user
 from werkzeug.security import generate_password_hash, check_password_hash
@@ -118,1047 +125,2895 @@ class PreApproved(db.Model):
     id = db.Column(db.Integer, primary_key=True)
     student_id = db.Column(db.String(50), unique=True, nullable=False)
 
+class PaymentSubmission(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    user_id = db.Column(db.Integer, db.ForeignKey('user.id'), nullable=False, index=True)
+    amount_egp = db.Column(db.Float, default=0.0)
+    expected_amount_egp = db.Column(db.Float, default=80.0)
+    reference_number = db.Column(db.String(64), unique=True, nullable=True, index=True)
+    image_sha256 = db.Column(db.String(64), unique=True, nullable=False, index=True)
+    image_data_url = db.Column(db.Text, nullable=False)
+    sender_info = db.Column(db.String(240), nullable=True)
+    receiver_matched = db.Column(db.Boolean, default=False)
+    transfer_date = db.Column(db.String(120), nullable=True)
+    status = db.Column(db.String(30), default='pending_review', index=True)
+    ai_confidence = db.Column(db.Integer, default=0)
+    ai_reason = db.Column(db.String(500), nullable=True)
+    created_at = db.Column(db.DateTime, default=lambda: datetime.now(timezone.utc))
+    user = db.relationship('User', backref='payment_submissions')
+
+class PasswordResetToken(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    token = db.Column(db.String(96), unique=True, nullable=False, index=True)
+    user_id = db.Column(db.Integer, db.ForeignKey('user.id'), nullable=False, index=True)
+    expires_at = db.Column(db.DateTime, nullable=False)
+    used_at = db.Column(db.DateTime, nullable=True)
+    created_at = db.Column(db.DateTime, default=lambda: datetime.now(timezone.utc))
+    user = db.relationship('User', backref='reset_tokens')
+
+# Ensure tables exist safely (non-fatal if DB is temporarily unreachable on cold start)
+try:
+    with app.app_context():
+        db.create_all()
+except Exception as _db_init_err:
+    print(f"DB init warning: {_db_init_err}")
+
+# ---------------------------------------------------------
+# 3A. TELEGRAM BOT & STUDENT HELPERS
+# ---------------------------------------------------------
+def _get_student_name(student_id):
+    try:
+        sid = str(int(float(student_id)))
+    except Exception:
+        sid = str(student_id or '').strip()
+    if not sheet1_df.empty and sid:
+        m = sheet1_df[sheet1_df['ID'] == sid]
+        if not m.empty:
+            nm = m.iloc[0].get('NAME')
+            if pd.notna(nm) and str(nm).strip():
+                return str(nm).strip()
+    return 'Unknown'
+
+def _external_https_url(endpoint, **values):
+    url = url_for(endpoint, _external=True, **values)
+    proto = request.headers.get('X-Forwarded-Proto', '')
+    if proto == 'https' and url.startswith('http://'):
+        url = 'https://' + url[len('http://'):]
+    return url
+
+def _telegram_config():
+    token = os.environ.get('TELEGRAM_BOT_TOKEN', '').strip()
+    chat_id = os.environ.get('TELEGRAM_ADMIN_CHAT_ID', '').strip()
+    return token, chat_id
+
+def _telegram_api_json(method, payload):
+    token, _ = _telegram_config()
+    if not token:
+        return None
+    url = f"https://api.telegram.org/bot{token}/{method}"
+    data = json.dumps(payload).encode('utf-8')
+    req = urllib.request.Request(
+        url,
+        data=data,
+        headers={'Content-Type': 'application/json'},
+        method='POST',
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            return json.loads(resp.read().decode('utf-8', errors='replace'))
+    except Exception as err:
+        print(f"Telegram API error ({method}): {err}")
+        return None
+
+def _telegram_send_photo(chat_id, image_bytes, mime_type, caption, reply_markup=None):
+    token, _ = _telegram_config()
+    if not token or not chat_id:
+        return None
+    boundary = f"----CliniQBoundary{secrets.token_hex(8)}"
+    ext = 'png' if 'png' in (mime_type or '') else ('webp' if 'webp' in (mime_type or '') else 'jpg')
+    parts = []
+
+    def add_field(name, value):
+        parts.append(f"--{boundary}\r\n".encode('utf-8'))
+        parts.append(f'Content-Disposition: form-data; name="{name}"\r\n\r\n'.encode('utf-8'))
+        parts.append(str(value).encode('utf-8'))
+        parts.append(b"\r\n")
+
+    add_field('chat_id', chat_id)
+    add_field('caption', caption[:1000])
+    if reply_markup is not None:
+        add_field('reply_markup', json.dumps(reply_markup))
+
+    parts.append(f"--{boundary}\r\n".encode('utf-8'))
+    parts.append(f'Content-Disposition: form-data; name="photo"; filename="receipt.{ext}"\r\n'.encode('utf-8'))
+    parts.append(f"Content-Type: {mime_type or 'image/jpeg'}\r\n\r\n".encode('utf-8'))
+    parts.append(image_bytes)
+    parts.append(f"\r\n--{boundary}--\r\n".encode('utf-8'))
+
+    body = b''.join(parts)
+    url = f"https://api.telegram.org/bot{token}/sendPhoto"
+    req = urllib.request.Request(
+        url,
+        data=body,
+        headers={'Content-Type': f'multipart/form-data; boundary={boundary}'},
+        method='POST',
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=12) as resp:
+            return json.loads(resp.read().decode('utf-8', errors='replace'))
+    except Exception as err:
+        print(f"Telegram sendPhoto error: {err}")
+        fallback_payload = {'chat_id': chat_id, 'text': caption[:4000]}
+        if reply_markup is not None:
+            fallback_payload['reply_markup'] = reply_markup
+        return _telegram_api_json('sendMessage', fallback_payload)
+
+def notify_telegram_payment(sub, user, image_bytes, mime_type):
+    token, admin_chat_id = _telegram_config()
+    if not token or not admin_chat_id:
+        return
+    try:
+        student_name = _get_student_name(user.student_id)
+        status_label = {
+            'approved': 'Auto-Approved Subscription',
+            'flagged': 'Action Required: FLAGGED',
+            'pending_review': 'Action Required: PENDING REVIEW',
+        }.get(sub.status, sub.status.upper())
+
+        caption = (
+            f"[CliniQ Ranking] {status_label}\n"
+            f"Submission ID: {sub.id}\n"
+            f"Student ID: {user.student_id}\n"
+            f"Name: {student_name}\n"
+            f"Amount: {sub.amount_egp:g} / {sub.expected_amount_egp:g} EGP\n"
+            f"Reference: {sub.reference_number or 'N/A'}\n"
+            f"AI Confidence: {sub.ai_confidence}%\n"
+            f"Reason: {sub.ai_reason or 'N/A'}"
+        )
+
+        reply_markup = None
+        if sub.status in ('pending_review', 'flagged'):
+            reply_markup = {
+                'inline_keyboard': [[
+                    {'text': 'Approve and Activate', 'callback_data': f'approve:{sub.id}'},
+                    {'text': 'Reject', 'callback_data': f'reject:{sub.id}'},
+                ]]
+            }
+
+        _telegram_send_photo(admin_chat_id, image_bytes, mime_type, caption, reply_markup=reply_markup)
+    except Exception as err:
+        print(f"Telegram notify error: {err}")
+
+# ---------------------------------------------------------
+# 3B. AUTOMATIC AI PAYMENT VERIFICATION (PORTED FROM FAMILY MEDICINE QBANK)
+# ---------------------------------------------------------
+PAYMENT_PRICE_EGP = 80
+INSTAPAY_LINK = "https://ipn.eg/S/abdohamdi6/instapay/4owLr3"
+INSTAPAY_IPA = "abdohamdi6@instapay"
+INSTAPAY_PHONE = "01120646338"
+INSTAPAY_MASKED_PREFIX = "abdelrahman h"
+VFCASH_NUMBER = "01002180473"
+VFCASH_LINK = "http://vf.eg/vfcash?id=mt&qrId=oy3Hcx"
+
+_gemini_key_index = 0
+_upload_timestamps = {}
+_UPLOAD_WINDOW_SECONDS = 3600
+_MAX_UPLOADS_PER_HOUR = 6
+
+def _resolve_gemini_keys():
+    raw_keys = []
+    multi = os.environ.get('GEMINI_API_KEYS', '')
+    if multi:
+        raw_keys.extend(re.split(r'[\s,;]+', multi))
+    single = os.environ.get('GEMINI_API_KEY', '')
+    if single:
+        raw_keys.append(single)
+    seen = set()
+    out = []
+    for k in raw_keys:
+        k = k.strip()
+        if k and k not in seen:
+            seen.add(k)
+            out.append(k)
+    return out
+
+def _normalize_digits(raw):
+    if not raw:
+        return ''
+    arabic_digits = str.maketrans('٠١٢٣٤٥٦٧٨٩', '0123456789')
+    return re.sub(r'[^0-9]', '', str(raw).translate(arabic_digits))
+
+def _matches_expected_receiver(receiver_text):
+    if not receiver_text:
+        return False
+    norm = re.sub(r'\s+', ' ', str(receiver_text).lower()).strip()
+    digits = _normalize_digits(receiver_text)
+    if (
+        INSTAPAY_PHONE in digits
+        or f"2{INSTAPAY_PHONE}" in digits
+        or VFCASH_NUMBER in digits
+        or f"2{VFCASH_NUMBER}" in digits
+    ):
+        return True
+    if INSTAPAY_IPA in norm or 'abdohamdi6' in norm:
+        return True
+    if (
+        INSTAPAY_MASKED_PREFIX in norm
+        or 'abdelrahman hamdy' in norm
+        or 'عبدالرحمن حمدي' in norm
+        or 'عبد الرحمن حمدي' in norm
+    ):
+        return True
+    return False
+
+def _has_explicit_different_receiver(receiver_text):
+    if not receiver_text:
+        return False
+    norm = str(receiver_text).lower().strip()
+    digits = _normalize_digits(receiver_text)
+    has_other_ipa = bool(re.search(r'[a-z0-9._-]+@instapay', norm)) and ('abdohamdi6' not in norm)
+    m = re.search(r'01[0125]\d{8}', digits)
+    has_other_phone = bool(m and m.group(0) not in (INSTAPAY_PHONE, VFCASH_NUMBER))
+    return has_other_ipa or has_other_phone
+
+def _enforce_upload_rate_limit(user_id):
+    now = time.time()
+    recent = [t for t in _upload_timestamps.get(user_id, []) if now - t < _UPLOAD_WINDOW_SECONDS]
+    if len(recent) >= _MAX_UPLOADS_PER_HOUR:
+        return False
+    recent.append(now)
+    _upload_timestamps[user_id] = recent
+    return True
+
+def _parse_data_url(data_url):
+    if not isinstance(data_url, str):
+        raise ValueError('صيغة الصورة غير مدعومة. يرجى رفع صورة PNG أو JPG أو WebP.')
+    m = re.match(r'^data:(image/(?:png|jpeg|jpg|webp));base64,([A-Za-z0-9+/=]+)$', data_url.strip(), re.I)
+    if not m:
+        raise ValueError('صيغة الصورة غير مدعومة. يرجى رفع صورة PNG أو JPG أو WebP.')
+    mime_type = m.group(1).lower()
+    if mime_type == 'image/jpg':
+        mime_type = 'image/jpeg'
+    b64 = m.group(2)
+    try:
+        buf = base64.b64decode(b64, validate=True)
+    except Exception:
+        raise ValueError('بيانات الصورة غير صالحة.')
+    if len(buf) < 1024 or len(buf) > 1_600_000:
+        raise ValueError('حجم الصورة غير مناسب (يجب أن يكون أقل من 1.5 ميجابايت).')
+    return mime_type, buf, b64
+
+def _parse_iso_datetime(iso_str):
+    if not iso_str:
+        return None
+    s = str(iso_str).strip()
+    if s.endswith('Z'):
+        s = s[:-1] + '+00:00'
+    try:
+        dt = datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt
+    except Exception:
+        return None
+
+def evaluate_instapay_extraction(raw, expected_amount_egp=PAYMENT_PRICE_EGP, max_age_days=45, now=None):
+    now = now or datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+
+    ref_digits = _normalize_digits(raw.get('referenceNumber', ''))
+    valid_ref = ref_digits if 8 <= len(ref_digits) <= 22 else None
+
+    receiver_text = str(raw.get('receiverText') or '')
+    receiver_matched = (
+        (bool(raw.get('receiverMatched')) and not _has_explicit_different_receiver(receiver_text))
+        or _matches_expected_receiver(receiver_text)
+    )
+
+    try:
+        amount_egp = float(raw.get('amountEgp') or 0)
+        if amount_egp != amount_egp:  # NaN check
+            amount_egp = 0.0
+    except Exception:
+        amount_egp = 0.0
+
+    fees_raw = raw.get('feesEgp')
+    fees_egp = None
+    if fees_raw is not None:
+        try:
+            f = float(fees_raw)
+            if f == f and f >= 0:
+                fees_egp = f
+        except Exception:
+            fees_egp = None
+
+    total_raw = raw.get('totalAmountEgp')
+    total_amount_egp = None
+    if total_raw is not None:
+        try:
+            t = float(total_raw)
+            if t == t and t > 0:
+                total_amount_egp = t
+        except Exception:
+            total_amount_egp = None
+
+    try:
+        conf_val = float(raw.get('confidence') or 0)
+        confidence = max(0, min(100, int(round(conf_val))))
+    except Exception:
+        confidence = 0
+
+    tamper_reasons = [str(s).strip() for s in (raw.get('tamperSignals') or []) if str(s).strip()]
+
+    # Deterministic math check: on InstaPay receipts showing both Fees and Total Amount,
+    # Total Amount must equal Transfer Amount + Fees (e.g. 80 + 0.5 = 80.5, never 80).
+    if (
+        amount_egp > 0
+        and fees_egp is not None
+        and total_amount_egp is not None
+        and abs(amount_egp + fees_egp - total_amount_egp) > 0.15
+    ):
+        tamper_reasons.append(
+            f"عدم تطابق حسابي بالإيصال: مبلغ التحويل ({amount_egp}) + الرسوم ({fees_egp}) لا يساوي الإجمالي ({total_amount_egp})"
+        )
+
+    tampered = bool(raw.get('isTamperedOrSuspicious')) or len(tamper_reasons) > 0
+    is_receipt = bool(raw.get('isInstaPayReceipt'))
+    is_success = bool(raw.get('isSuccessScreen'))
+    raw_reason = str(raw.get('reason') or '').strip()
+
+    if not is_receipt and confidence >= 70:
+        return {
+            'decision': 'rejected',
+            'reference_number': valid_ref,
+            'receiver_matched': receiver_matched,
+            'amount_egp': amount_egp,
+            'fees_egp': fees_egp,
+            'total_amount_egp': total_amount_egp,
+            'tampered': False,
+            'tamper_reasons': [],
+            'confidence': confidence,
+            'reason': raw_reason or 'الصورة المرفوعة ليست إيصال تحويل InstaPay أو Vodafone Cash واضحاً.',
+        }
+
+    if tampered:
+        return {
+            'decision': 'flagged',
+            'reference_number': valid_ref,
+            'receiver_matched': receiver_matched,
+            'amount_egp': amount_egp,
+            'fees_egp': fees_egp,
+            'total_amount_egp': total_amount_egp,
+            'tampered': True,
+            'tamper_reasons': tamper_reasons or [raw_reason or 'تم رصد علامات تعديل أو تلاعب في أرقام/خطوط الإيصال.'],
+            'confidence': confidence,
+            'reason': (tamper_reasons[0] if tamper_reasons else raw_reason) or 'تم رصد علامات تعديل أو عدم تطابق في بيانات الإيصال — محول للمراجعة.',
+        }
+
+    if not is_success and confidence >= 75:
+        return {
+            'decision': 'rejected',
+            'reference_number': valid_ref,
+            'receiver_matched': receiver_matched,
+            'amount_egp': amount_egp,
+            'fees_egp': fees_egp,
+            'total_amount_egp': total_amount_egp,
+            'tampered': False,
+            'tamper_reasons': [],
+            'confidence': confidence,
+            'reason': raw_reason or 'الصورة لا تُظهر شاشة إتمام التحويل بنجاح (تمت العملية بنجاح). يرجى رفع الإيصال النهائي.',
+        }
+
+    if amount_egp > 0 and amount_egp < expected_amount_egp:
+        return {
+            'decision': 'rejected',
+            'reference_number': valid_ref,
+            'receiver_matched': receiver_matched,
+            'amount_egp': amount_egp,
+            'fees_egp': fees_egp,
+            'total_amount_egp': total_amount_egp,
+            'tampered': False,
+            'tamper_reasons': [],
+            'confidence': confidence,
+            'reason': f'المبلغ الظاهر ({amount_egp:g} ج.م) أقل من قيمة الاشتراك المطلوبة ({expected_amount_egp:g} ج.م).',
+        }
+
+    if not receiver_matched and _has_explicit_different_receiver(receiver_text) and confidence >= 75:
+        return {
+            'decision': 'rejected',
+            'reference_number': valid_ref,
+            'receiver_matched': False,
+            'amount_egp': amount_egp,
+            'fees_egp': fees_egp,
+            'total_amount_egp': total_amount_egp,
+            'tampered': False,
+            'tamper_reasons': [],
+            'confidence': confidence,
+            'reason': f'التحويل في الإيصال موجّه إلى مستلم مختلف وليس {INSTAPAY_IPA} أو {VFCASH_NUMBER}.',
+        }
+
+    date_ok = True
+    date_flag_reason = ''
+    transfer_dt = _parse_iso_datetime(raw.get('transferDateIso'))
+    if transfer_dt is not None:
+        age_days = (now - transfer_dt).total_seconds() / 86400.0
+        transfer_date_raw = str(raw.get('transferDateRaw') or raw.get('transferDateIso') or '')
+        if age_days > max_age_days:
+            date_ok = False
+            date_flag_reason = f'تاريخ الإيصال قديم ({transfer_date_raw}) ويحتاج مراجعة سريعة.'
+        elif age_days < -2:
+            date_ok = False
+            date_flag_reason = f'تاريخ الإيصال غير منطقي ({transfer_date_raw}) ويحتاج مراجعة.'
+
+    if (
+        is_receipt
+        and is_success
+        and not tampered
+        and receiver_matched
+        and amount_egp >= expected_amount_egp
+        and confidence >= 85
+        and date_ok
+    ):
+        return {
+            'decision': 'approved',
+            'reference_number': valid_ref,
+            'receiver_matched': True,
+            'amount_egp': amount_egp,
+            'fees_egp': fees_egp,
+            'total_amount_egp': total_amount_egp,
+            'tampered': False,
+            'tamper_reasons': [],
+            'confidence': confidence,
+            'reason': raw_reason or 'تم التحقق من إيصال التحويل تلقائياً وتفعيل الحساب بنجاح.',
+        }
+
+    fallback_reason = (
+        date_flag_reason
+        or ('بيانات المستلم في الإيصال غير واضحة وتحتاج مراجعة سريعة من الإدارة.' if not receiver_matched else '')
+        or raw_reason
+        or 'الصورة بحاجة لمراجعة سريعة من الإدارة للتأكيد.'
+    )
+    return {
+        'decision': 'pending_review',
+        'reference_number': valid_ref,
+        'receiver_matched': receiver_matched,
+        'amount_egp': amount_egp,
+        'fees_egp': fees_egp,
+        'total_amount_egp': total_amount_egp,
+        'tampered': False,
+        'tamper_reasons': [],
+        'confidence': confidence,
+        'reason': fallback_reason,
+    }
+
+def verify_instapay_receipt_image(image_base64, mime_type, expected_amount_egp=PAYMENT_PRICE_EGP):
+    global _gemini_key_index
+    keys = _resolve_gemini_keys()
+    if not keys:
+        fallback = {
+            'isInstaPayReceipt': True,
+            'isSuccessScreen': True,
+            'isTamperedOrSuspicious': False,
+            'tamperSignals': [],
+            'amountEgp': 0,
+            'feesEgp': None,
+            'totalAmountEgp': None,
+            'receiverMatched': False,
+            'receiverText': '',
+            'senderInfo': '',
+            'referenceNumber': '',
+            'transferDateRaw': '',
+            'transferDateIso': None,
+            'confidence': 0,
+            'reason': 'GEMINI_API_KEY غير متاح — تم تحويل الإيصال للمراجعة اليدوية.',
+        }
+        return fallback, evaluate_instapay_extraction(fallback, expected_amount_egp=expected_amount_egp)
+
+    prompt = f"""You are a forensic financial receipt OCR and authenticity inspector for Egyptian InstaPay and Vodafone Cash (Ana Vodafone / VF Cash wallet) transfer screenshots (Arabic and English UI).
+
+NOTE ON CROPPED MOBILE / IPHONE SCREENSHOTS:
+The bottom section containing Reference Number ("المرجع" / "رقم العملية"), Date ("التاريخ"), Fees ("الرسوم"), or Total Amount ("إجمالي المبلغ") is often cropped off on mobile screens.
+Do NOT treat cropped/missing bottom fields as suspicious if the visible top header ("تمت العملية بنجاح" / "تم التحويل بنجاح" / "Approved Transaction" + checkmark), the EGP amount, and the receiver box ("إلى" / "إلى انستاباي" / "To" / target wallet) are clearly genuine and unedited.
+
+FORENSIC ANTI-FORGERY CHECKS (CRITICAL — check carefully before approving):
+1. ARITHMETIC CONSISTENCY (when BOTH Fees and Total Amount are visible):
+   - Extract numeric Transfer Amount ("amountEgp"), Fees ("feesEgp"), and Total Amount ("totalAmountEgp").
+   - In genuine InstaPay receipts, Total Amount MUST equal Transfer Amount + Fees (for example: {expected_amount_egp} + 0.5 = {expected_amount_egp + 0.5} EGP, or {expected_amount_egp} + 0 = {expected_amount_egp} EGP).
+   - If Fees > 0 (e.g. 0.5 EGP) and Total Amount equals Transfer Amount (e.g. Fees 0.5 EGP + Total Amount {expected_amount_egp} EGP instead of {expected_amount_egp + 0.5} EGP), or any mismatch > 0.15 EGP, set "isTamperedOrSuspicious": true and report it in "tamperSignals".
+2. PIXEL & TYPOGRAPHY FORENSICS (Inspect digits around Transfer Amount, Total Amount, and Receiver):
+   - Look closely for white or off-white rectangular paint-over patches, eraser smears, blur/pixelation halos, or uneven background shading next to/around digits (common when editing a previous amount with phone Markup/Paint).
+   - Compare font family, stroke thickness, pure #000 black tone vs native dark UI charcoal, baseline alignment against "EGP", and sharpness relative to adjacent labels ("Fees", "Send Money").
+   - Any pasted/drawn/overwritten digit or receiver address MUST set "isTamperedOrSuspicious": true and describe the exact artifact in "tamperSignals".
+
+Expected receiver account (accept either InstaPay OR Vodafone Cash; ONLY inspect the RECEIVER / "إلى" / "To" / target wallet box, NEVER the sender box):
+- InstaPay Phone: "{INSTAPAY_PHONE}" (or "+2{INSTAPAY_PHONE}")
+- InstaPay IPA address: "{INSTAPAY_IPA}"
+- Vodafone Cash wallet number: "{VFCASH_NUMBER}" (or "+2{VFCASH_NUMBER}")
+- Masked/full receiver name: "{INSTAPAY_MASKED_PREFIX}**** ..." or "Abdelrahman Hamdi" / "عبدالرحمن ..." / "عبد الرحمن ..."
+Minimum required amount: {expected_amount_egp} EGP.
+Do NOT treat a {expected_amount_egp} EGP transfer as insufficient when {expected_amount_egp} EGP is the required amount for this student.
+
+Extract ONLY valid JSON with these exact keys:
+{{
+  "isInstaPayReceipt": boolean,          // true if genuine Egyptian InstaPay / IPN OR Vodafone Cash ("فودافون كاش" / Ana Vodafone / VF Cash SMS/app confirmation) transfer receipt UI
+  "isSuccessScreen": boolean,            // true ONLY if completed ("تمت العملية بنجاح" / "تم التحويل بنجاح" / "Approved Transaction" / "Transaction Successful" + checkmark), false if confirmation prompt or failed
+  "isTamperedOrSuspicious": boolean,     // true if mismatched fonts, white paint-over smears, pasted numbers, blurred/edited fields, arithmetic mismatch (amount + fees != total), or fake screenshot
+  "tamperSignals": string[],             // concrete visual or arithmetic editing anomalies observed, else []
+  "amountEgp": number,                   // numeric Transfer Amount in EGP (e.g. 80, 100, 600); 0 if unreadable
+  "feesEgp": number | null,              // numeric Fees in EGP if visible (e.g. 0, 0.5, 1), else null
+  "totalAmountEgp": number | null,       // numeric Total Amount in EGP if visible (e.g. 80.5, 80), else null
+  "receiverMatched": boolean,            // true if receiver box shows "{INSTAPAY_PHONE}" OR "{VFCASH_NUMBER}" OR "{INSTAPAY_IPA}" OR "{INSTAPAY_MASKED_PREFIX}..." OR "Abdelrahman Hamdi"
+  "receiverText": string,                // exact visible lines from the "إلى / To / المحفظة المحول إليها" receiver section only
+  "senderInfo": string,                  // visible sender IPA / phone / name from the "من / From" section (or empty string if cropped)
+  "referenceNumber": string,             // digits ONLY of "المرجع" / "Reference Number" / "رقم العملية" if visible, else ""
+  "transferDateRaw": string,             // visible date & time text if shown, else ""
+  "transferDateIso": string | null,      // ISO-8601 date string YYYY-MM-DDTHH:mm:ss if visible, else null
+  "confidence": number,                  // integer 0..100 confidence in legibility and authenticity
+  "reason": string                       // short clear explanation in Arabic (1 sentence)
+}}"""
+
+    models = ['gemini-3-flash-preview', 'gemini-3.1-flash-lite-preview', 'gemini-3.5-flash-lite']
+    parsed = None
+    last_error = ''
+
+    start_offset = _gemini_key_index % len(keys)
+    _gemini_key_index = (_gemini_key_index + 1) % len(keys)
+
+    payload_bytes = json.dumps({
+        'contents': [{
+            'parts': [
+                {'text': prompt},
+                {'inlineData': {'mimeType': mime_type or 'image/jpeg', 'data': image_base64}},
+            ]
+        }],
+        'generationConfig': {
+            'responseMimeType': 'application/json',
+            'temperature': 0,
+            'maxOutputTokens': 1024,
+        },
+    }).encode('utf-8')
+
+    for ki in range(len(keys)):
+        if parsed is not None:
+            break
+        api_key = keys[(start_offset + ki) % len(keys)]
+        for model in models:
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
+            req = urllib.request.Request(
+                url,
+                data=payload_bytes,
+                headers={'Content-Type': 'application/json'},
+                method='POST',
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=30) as resp:
+                    body = json.loads(resp.read().decode('utf-8', errors='replace'))
+                raw_text = (
+                    (body.get('candidates') or [{}])[0]
+                    .get('content', {})
+                    .get('parts', [{}])[0]
+                    .get('text', '')
+                )
+                obj = json.loads(raw_text)
+                parsed = {
+                    'isInstaPayReceipt': bool(obj.get('isInstaPayReceipt')),
+                    'isSuccessScreen': bool(obj.get('isSuccessScreen')),
+                    'isTamperedOrSuspicious': bool(obj.get('isTamperedOrSuspicious')),
+                    'tamperSignals': [str(s).strip() for s in (obj.get('tamperSignals') or []) if str(s or '').strip()],
+                    'amountEgp': float(obj.get('amountEgp') or 0),
+                    'feesEgp': float(obj['feesEgp']) if obj.get('feesEgp') is not None else None,
+                    'totalAmountEgp': float(obj['totalAmountEgp']) if obj.get('totalAmountEgp') is not None else None,
+                    'receiverMatched': bool(obj.get('receiverMatched')),
+                    'receiverText': str(obj.get('receiverText') or ''),
+                    'senderInfo': str(obj.get('senderInfo') or ''),
+                    'referenceNumber': str(obj.get('referenceNumber') or ''),
+                    'transferDateRaw': str(obj.get('transferDateRaw') or ''),
+                    'transferDateIso': str(obj['transferDateIso']) if obj.get('transferDateIso') else None,
+                    'confidence': float(obj.get('confidence') or 0),
+                    'reason': str(obj.get('reason') or ''),
+                }
+                break
+            except urllib.error.HTTPError as he:
+                last_error = f"HTTP {he.code} ({model})"
+                if he.code == 429:
+                    break  # rotate immediately to next API key
+                continue
+            except Exception as err:
+                last_error = f"{model}: {str(err)[:80]}"
+                continue
+
+    if parsed is None:
+        fallback = {
+            'isInstaPayReceipt': True,
+            'isSuccessScreen': True,
+            'isTamperedOrSuspicious': False,
+            'tamperSignals': [],
+            'amountEgp': 0,
+            'feesEgp': None,
+            'totalAmountEgp': None,
+            'receiverMatched': False,
+            'receiverText': '',
+            'senderInfo': '',
+            'referenceNumber': '',
+            'transferDateRaw': '',
+            'transferDateIso': None,
+            'confidence': 40,
+            'reason': f'تعذر الفحص التلقائي حالياً ({last_error[:60]}) — حُوّل الإيصال للمراجعة السريعة.',
+        }
+        return fallback, evaluate_instapay_extraction(fallback, expected_amount_egp=expected_amount_egp)
+
+    return parsed, evaluate_instapay_extraction(parsed, expected_amount_egp=expected_amount_egp)
+
 @login_manager.user_loader
 def load_user(user_id):
     return db.session.get(User, int(user_id))
 # ---------------------------------------------------------
-# 4. TEMPLATES (MERGED ORIGINAL DESIGN + AUTH)
+# 4. TEMPLATES (CLINIQ RANKING DESIGN SYSTEM — ANTI-AI-SLOP)
 # ---------------------------------------------------------
 
-# تصميم احترافي جديد (CSS Pro)
-auth_style = """
+cliniq_fonts = """<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Cairo:wght@400;600;700&family=Inter:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@600;700;800&display=swap" rel="stylesheet">"""
+
+cliniq_tokens_css = """/* hallmark: v2.0.0 | theme: cliniq-light (by request) | scope: app | surface: CliniQ Ranking */
+/* critique: clean CliniQ blue-on-paper academic portal; zero emojis, zero purple gradients, preserved data tables and charts */
+:root {
+    --primary-50: #f2f7fd;
+    --primary-100: #e6eff9;
+    --primary-200: #c7dcf2;
+    --primary-500: #2c71b5;
+    --primary-600: #2161a8;
+    --primary-700: #1c4e88;
+    --primary-800: #1c4373;
+    --bg: #f6f8fb;
+    --surface: #ffffff;
+    --surface-muted: #f0f4f8;
+    --ink: #1d2530;
+    --muted-ink: #617085;
+    --border: #d8e1ec;
+    --danger: #c42020;
+    --danger-bg: #fef2f2;
+    --danger-border: #fecaca;
+    --success: #0e7c5b;
+    --success-bg: #ecfdf5;
+    --success-border: #a7f3d0;
+    --warning: #b45309;
+    --warning-bg: #fffbeb;
+    --warning-border: #fde68a;
+    --instapay: #5b2d90;
+    --vfcash: #e60000;
+    --amber-mark: #f59e0b;
+    --amber-mark-on-dark: #fcd34d;
+    --on-primary: #ffffff;
+    --font-display: 'Plus Jakarta Sans', 'Cairo', system-ui, -apple-system, sans-serif;
+    --font-body: 'Inter', 'Cairo', system-ui, -apple-system, sans-serif;
+    --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+*, *::before, *::after { box-sizing: border-box; }
+html, body { overflow-x: clip; margin: 0; padding: 0; }
+body {
+    font-family: var(--font-body);
+    background-color: var(--bg);
+    color: var(--ink);
+    -webkit-font-smoothing: antialiased;
+}
+:focus-visible {
+    outline: 2px solid var(--primary-500);
+    outline-offset: 2px;
+}
+@media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after {
+        animation-duration: 0.01ms !important;
+        transition-duration: 0.01ms !important;
+    }
+}
+
+.cq-brand {
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+    text-decoration: none;
+    color: inherit;
+}
+.cq-mark {
+    position: relative;
+    display: inline-block;
+    width: 34px;
+    height: 34px;
+    flex-shrink: 0;
+}
+.cq-mark > span {
+    position: absolute;
+    inset: 0;
+    mask-size: contain;
+    -webkit-mask-size: contain;
+    mask-repeat: no-repeat;
+    -webkit-mask-repeat: no-repeat;
+    mask-position: center;
+    -webkit-mask-position: center;
+}
+.cq-mark-deep {
+    background-color: var(--primary-800);
+    mask-image: url('/static/cliniq-mark-deep.png');
+    -webkit-mask-image: url('/static/cliniq-mark-deep.png');
+}
+.cq-mark-primary {
+    background-color: var(--primary-600);
+    mask-image: url('/static/cliniq-mark-primary.png');
+    -webkit-mask-image: url('/static/cliniq-mark-primary.png');
+}
+.cq-mark-accent {
+    background-color: var(--amber-mark);
+    mask-image: url('/static/cliniq-mark-accent.png');
+    -webkit-mask-image: url('/static/cliniq-mark-accent.png');
+}
+.cq-brand.mono .cq-mark-deep { background-color: rgba(255,255,255,0.78); }
+.cq-brand.mono .cq-mark-primary { background-color: var(--on-primary); }
+.cq-brand.mono .cq-mark-accent { background-color: var(--amber-mark-on-dark); }
+.cq-wordmark {
+    font-family: var(--font-display);
+    font-size: 19px;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    line-height: 1.1;
+    color: var(--ink);
+}
+.cq-wordmark .q-accent { color: var(--primary-600); font-weight: 800; }
+.cq-brand.mono .cq-wordmark { color: var(--on-primary); }
+.cq-brand.mono .cq-wordmark .q-accent { color: var(--on-primary); }
+.cq-wordmark-sub {
+    display: block;
+    font-family: var(--font-body);
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--muted-ink);
+    margin-top: 2px;
+}
+.cq-brand.mono .cq-wordmark-sub { color: rgba(255,255,255,0.78); }"""
+
+cliniq_logo_dark = """<span class="cq-brand mono">
+    <span class="cq-mark" role="img" aria-label="CliniQ Ranking">
+        <span class="cq-mark-deep" aria-hidden="true"></span>
+        <span class="cq-mark-primary" aria-hidden="true"></span>
+        <span class="cq-mark-accent" aria-hidden="true"></span>
+    </span>
+    <span>
+        <span class="cq-wordmark">Clini<span class="q-accent">Q</span> Ranking</span>
+        <span class="cq-wordmark-sub">AFM 27 Academic Portal</span>
+    </span>
+</span>"""
+
+cliniq_logo_light = """<span class="cq-brand">
+    <span class="cq-mark" role="img" aria-label="CliniQ Ranking">
+        <span class="cq-mark-deep" aria-hidden="true"></span>
+        <span class="cq-mark-primary" aria-hidden="true"></span>
+        <span class="cq-mark-accent" aria-hidden="true"></span>
+    </span>
+    <span>
+        <span class="cq-wordmark">Clini<span class="q-accent">Q</span> Ranking</span>
+        <span class="cq-wordmark-sub">AFM 27 Academic Portal</span>
+    </span>
+</span>"""
+
+auth_style = f"""{cliniq_fonts}
 <style>
-    @import url('https://fonts.googleapis.com/css2?family=Cairo:wght@400;600;700&display=swap');
+{cliniq_tokens_css}
 
-    * { box-sizing: border-box; margin: 0; padding: 0; }
-    
-    body { 
-        font-family: 'Cairo', sans-serif; 
-        background-color: #f0f2f5; 
-        background-image: url('https://i.ibb.co/zHRhsP6j/bg.jpg'); /* نفس خلفيتك */
-        background-size: cover; 
-        background-position: center; 
-        background-attachment: fixed;
-        display: flex;
-        align-items: center;
-        justify-content: center;
-        min-height: 100vh;
-        direction: ltr; /* الحقول انجليزي فالافضل الاتجاه يسار */
-    }
-    
-    /* طبقة تغميق الخلفية عشان الكلام يبان */
-    body::before {
-        content: '';
-        position: absolute;
-        top: 0; left: 0; width: 100%; height: 100%;
-        background: rgba(0, 0, 0, 0.05);
-        backdrop-filter: blur(3px);
-        z-index: -1;
-    }
+body {{
+    min-height: 100dvh;
+    direction: ltr;
+    background-color: var(--bg);
+    color: var(--ink);
+}}
 
-    .auth-box { 
-        background: rgba(255, 255, 255, 0.95); 
-        width: 100%;
-        max-width: 420px; 
-        padding: 40px 30px; 
-        border-radius: 20px; 
-        box-shadow: 0 15px 35px rgba(0,0,0,0.15); 
-        text-align: center;
-        transition: transform 0.3s ease;
-        margin: 20px; /* مسافة من الحواف في الموبايل */
-    }
+.auth-shell {{
+    min-height: 100dvh;
+    display: grid;
+    grid-template-columns: minmax(0, 5fr) minmax(0, 7fr);
+}}
 
-    /* تأثير الهوف على الكارت */
-    .auth-box:hover {
-        transform: translateY(-5px);
-    }
+.auth-aside {{
+    position: relative;
+    overflow: hidden;
+    background: linear-gradient(155deg, var(--primary-700) 0%, var(--primary-800) 100%);
+    color: var(--on-primary);
+    padding: 44px 42px;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+}}
 
-    h2 { 
-        color: #2d3748; 
-        margin-bottom: 30px; 
-        font-weight: 700; 
-        font-size: 28px;
-        background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
-        -webkit-background-clip: text;
-        -webkit-text-fill-color: transparent;
-        letter-spacing: 1px;
-    }
+.auth-aside::before {{
+    content: "";
+    position: absolute;
+    inset: 0;
+    background-image:
+        linear-gradient(to right, rgba(255,255,255,0.05) 1px, transparent 1px),
+        linear-gradient(to bottom, rgba(255,255,255,0.05) 1px, transparent 1px);
+    background-size: 48px 48px;
+    pointer-events: none;
+}}
 
-    /* تنسيق حقول الإدخال مع الأيقونات */
-    .input-group {
-        position: relative;
-        margin-bottom: 20px;
-    }
+.auth-aside-inner {{
+    position: relative;
+    z-index: 1;
+    max-width: 420px;
+    margin: auto 0;
+    padding: 32px 0;
+}}
 
-    .input-group input { 
-        width: 100%; 
-        padding: 15px 15px 15px 45px; /* مسافة للأيقونة */
-        border: 2px solid #e2e8f0; 
-        border-radius: 12px; 
-        font-size: 16px; 
-        outline: none; 
-        transition: all 0.3s ease;
-        background: #f8fafc;
-        color: #4a5568;
-        font-family: 'Cairo', sans-serif;
-    }
+.auth-aside h2 {{
+    font-family: var(--font-display);
+    font-size: 30px;
+    font-weight: 700;
+    line-height: 1.2;
+    letter-spacing: -0.025em;
+    margin: 0 0 12px 0;
+    color: var(--on-primary);
+    overflow-wrap: break-word;
+    min-width: 0;
+}}
 
-    .input-group i {
-        position: absolute;
-        left: 15px;
-        top: 50%;
-        transform: translateY(-50%);
-        color: #a0aec0;
-        font-size: 18px;
-        transition: color 0.3s ease;
-    }
+.auth-aside-lead {{
+    font-size: 15px;
+    line-height: 1.6;
+    color: rgba(255,255,255,0.82);
+    margin: 0 0 28px 0;
+}}
 
-    /* لما تضغط جوه الخانة */
-    .input-group input:focus { 
-        border-color: #667eea; 
-        background: #fff;
-        box-shadow: 0 0 0 4px rgba(102, 126, 234, 0.1);
-    }
+.auth-features {{
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    border-top: 1px solid rgba(255,255,255,0.16);
+}}
 
-    .input-group input:focus + i {
-        color: #667eea;
-    }
+.auth-features li {{
+    display: flex;
+    align-items: flex-start;
+    gap: 14px;
+    padding: 16px 0;
+    border-bottom: 1px solid rgba(255,255,255,0.12);
+}}
 
-    button { 
-        width: 100%; 
-        padding: 15px; 
-        background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); 
-        color: white; 
-        border: none; 
-        border-radius: 12px; 
-        font-size: 18px; 
-        cursor: pointer; 
-        font-weight: 600; 
-        margin-top: 10px; 
-        transition: all 0.3s ease;
-        box-shadow: 0 4px 15px rgba(102, 126, 234, 0.35);
-    }
+.auth-feature-icon {{
+    width: 34px;
+    height: 34px;
+    border-radius: 9px;
+    background-color: rgba(255,255,255,0.11);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+    margin-top: 2px;
+    color: var(--on-primary);
+}}
 
-    button:hover { 
-        opacity: 0.95; 
-        transform: translateY(-2px); 
-        box-shadow: 0 6px 20px rgba(102, 126, 234, 0.45);
-    }
+.auth-feature-title {{
+    font-size: 14px;
+    font-weight: 600;
+    color: var(--on-primary);
+    margin-bottom: 3px;
+}}
 
-    button:active {
-        transform: translateY(0);
-    }
+.auth-feature-desc {{
+    font-size: 13px;
+    line-height: 1.5;
+    color: rgba(255,255,255,0.74);
+}}
 
-    .flash { 
-        padding: 12px; 
-        border-radius: 10px; 
-        margin-bottom: 20px; 
-        color: white; 
-        font-weight: 600; 
-        font-size: 14px;
-        display: flex;
-        align-items: center;
-        justify-content: center;
-        gap: 8px;
-    }
-    .error { background: #ff6b6b; box-shadow: 0 4px 15px rgba(255, 107, 107, 0.3); }
-    .success { background: #4caf50; box-shadow: 0 4px 15px rgba(76, 175, 80, 0.3); }
+.auth-aside-foot {{
+    position: relative;
+    z-index: 1;
+    font-size: 12px;
+    color: rgba(255,255,255,0.68);
+}}
 
-    .links {
-        margin-top: 25px;
-        font-size: 15px;
-        color: #718096;
-    }
+.auth-topbar {{
+    display: none;
+    background: linear-gradient(135deg, var(--primary-700) 0%, var(--primary-800) 100%);
+    color: var(--on-primary);
+    padding: 14px 20px;
+    align-items: center;
+    justify-content: space-between;
+}}
 
-    a { 
-        color: #667eea; 
-        text-decoration: none; 
-        font-weight: 700; 
-        transition: color 0.2s;
-    }
-    a:hover { color: #764ba2; text-decoration: underline; }
+.auth-stage {{
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    padding: 36px 24px;
+    min-width: 0;
+}}
 
-    .telegram-btn { 
-        background: #229ED9; 
-        display: flex; 
-        align-items: center; 
-        justify-content: center; 
-        gap: 10px; 
-        text-decoration: none; 
-        padding: 12px; 
-        color: white; 
-        border-radius: 12px; 
-        font-weight: bold; 
-        margin-top: 15px; 
-        transition: 0.3s; 
-        box-shadow: 0 4px 10px rgba(34, 158, 217, 0.3);
-    }
-    .telegram-btn:hover { 
-        background: #1b7fb0; 
-        transform: translateY(-2px); 
-        color: white; 
-        text-decoration: none;
-    }
+.auth-card {{
+    width: 100%;
+    max-width: 420px;
+    background-color: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 16px;
+    padding: 32px 30px;
+    box-shadow: 0 8px 30px rgba(28, 67, 115, 0.06);
+}}
 
-    /* تحسينات للموبايل */
-    @media (max-width: 480px) {
-        .auth-box {
-            padding: 30px 20px;
-            width: 90%;
-        }
-        h2 { font-size: 24px; }
-        input, button { font-size: 16px; }
-    }
+.mode-switch {{
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 4px;
+    background-color: var(--surface-muted);
+    padding: 4px;
+    border-radius: 10px;
+    margin-bottom: 24px;
+}}
+
+.mode-switch a {{
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 9px 12px;
+    border-radius: 7px;
+    font-size: 14px;
+    font-weight: 500;
+    color: var(--muted-ink);
+    text-decoration: none;
+    transition: background-color 0.16s ease, color 0.16s ease;
+}}
+
+.mode-switch a:hover {{
+    color: var(--ink);
+}}
+
+.mode-switch a.active {{
+    background-color: var(--primary-600);
+    color: var(--on-primary);
+    font-weight: 600;
+}}
+
+.auth-card h1 {{
+    font-family: var(--font-display);
+    font-size: 24px;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    color: var(--ink);
+    margin: 0 0 6px 0;
+}}
+
+.auth-subtitle {{
+    font-size: 14px;
+    color: var(--muted-ink);
+    margin: 0 0 22px 0;
+    line-height: 1.5;
+}}
+
+.field {{
+    margin-bottom: 16px;
+}}
+
+.field label {{
+    display: block;
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--ink);
+    margin-bottom: 6px;
+}}
+
+.field-wrap {{
+    position: relative;
+}}
+
+.field input {{
+    width: 100%;
+    height: 44px;
+    padding: 0 14px;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    background-color: var(--surface);
+    color: var(--ink);
+    font-family: var(--font-body);
+    font-size: 15px;
+    transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}}
+
+.field input:focus {{
+    border-color: var(--primary-600);
+    box-shadow: 0 0 0 3px var(--primary-100);
+    outline: none;
+}}
+
+.pw-toggle {{
+    position: absolute;
+    right: 8px;
+    top: 50%;
+    transform: translateY(-50%);
+    background: transparent;
+    border: none;
+    color: var(--muted-ink);
+    cursor: pointer;
+    padding: 6px 8px;
+    font-size: 12px;
+    font-weight: 600;
+    font-family: var(--font-body);
+    border-radius: 6px;
+    width: auto;
+    margin: 0;
+}}
+.pw-toggle:hover {{
+    color: var(--ink);
+    background-color: var(--surface-muted);
+}}
+
+.primary-btn {{
+    width: 100%;
+    height: 44px;
+    margin-top: 6px;
+    border: none;
+    border-radius: 10px;
+    background-color: var(--primary-600);
+    color: var(--on-primary);
+    font-family: var(--font-body);
+    font-size: 15px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background-color 0.15s ease, opacity 0.15s ease;
+}}
+
+.primary-btn:hover {{ background-color: var(--primary-700); }}
+.primary-btn:disabled {{ opacity: 0.55; cursor: not-allowed; }}
+
+.flash {{
+    padding: 11px 14px;
+    border-radius: 10px;
+    margin-bottom: 18px;
+    font-size: 13px;
+    font-weight: 500;
+    line-height: 1.45;
+    border: 1px solid transparent;
+}}
+.flash.error {{
+    background-color: var(--danger-bg);
+    color: var(--danger);
+    border-color: var(--danger-border);
+}}
+.flash.success {{
+    background-color: var(--success-bg);
+    color: var(--success);
+    border-color: var(--success-border);
+}}
+
+.auth-note {{
+    margin-top: 16px;
+    padding: 10px 12px;
+    border-radius: 9px;
+    background-color: var(--primary-50);
+    border: 1px solid var(--primary-200);
+    color: var(--primary-800);
+    font-size: 13px;
+    line-height: 1.45;
+}}
+
+.auth-foot {{
+    margin-top: 20px;
+    text-align: center;
+    font-size: 14px;
+    color: var(--muted-ink);
+}}
+
+.auth-foot a {{
+    color: var(--primary-600);
+    font-weight: 600;
+    text-decoration: none;
+}}
+.auth-foot a:hover {{ text-decoration: underline; }}
+
+.telegram-link {{
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    width: 100%;
+    padding: 11px 14px;
+    border-radius: 10px;
+    border: 1px solid var(--border);
+    background-color: var(--surface);
+    color: var(--primary-700);
+    font-size: 14px;
+    font-weight: 600;
+    text-decoration: none;
+    transition: background-color 0.15s ease, border-color 0.15s ease;
+}}
+.telegram-link:hover {{
+    background-color: var(--primary-50);
+    border-color: var(--primary-200);
+}}
+
+@media (max-width: 960px) {{
+    .auth-shell {{
+        grid-template-columns: 1fr;
+    }}
+    .auth-aside {{ display: none; }}
+    .auth-topbar {{ display: flex; }}
+    .auth-stage {{
+        padding: 28px 16px 40px;
+        justify-content: flex-start;
+    }}
+    .auth-card {{
+        padding: 24px 20px;
+    }}
+}}
 </style>
-<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
 """
+
+_auth_aside_features = """<ul class="auth-features">
+    <li>
+        <span class="auth-feature-icon" aria-hidden="true">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3v18h18"/><path d="M18 17V9"/><path d="M13 17V5"/><path d="M8 17v-3"/></svg>
+        </span>
+        <div>
+            <div class="auth-feature-title">Four-year academic breakdown</div>
+            <div class="auth-feature-desc">Full scores across years one through four, longitudinal steps, and collapsible term totals.</div>
+        </div>
+    </li>
+    <li>
+        <span class="auth-feature-icon" aria-hidden="true">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="m16 12-4-4-4 4"/><path d="M12 16V8"/></svg>
+        </span>
+        <div>
+            <div class="auth-feature-title">Target and rank calculators</div>
+            <div class="auth-feature-desc">Measure exact marks needed in fifth year or points separating you from any batch rank.</div>
+        </div>
+    </li>
+    <li>
+        <span class="auth-feature-icon" aria-hidden="true">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20"/></svg>
+        </span>
+        <div>
+            <div class="auth-feature-title">Residency matching archive</div>
+            <div class="auth-feature-desc">Filterable records for 2024, 2025, and 2026 placements with CSV export.</div>
+        </div>
+    </li>
+</ul>"""
+
+_pw_toggle_js = """<script>
+function togglePw(id, btn) {
+    const inp = document.getElementById(id);
+    if (!inp) return;
+    const isHidden = inp.type === 'password';
+    inp.type = isHidden ? 'text' : 'password';
+    btn.textContent = isHidden ? 'Hide' : 'Show';
+}
+</script>"""
 
 login_html = f"""<!doctype html>
 <html lang="en">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Login - AFM 27</title>
+    <title>Sign in - CliniQ Ranking</title>
+    <link rel="icon" type="image/png" href="{{{{ url_for('static', filename='logoTB.png') }}}}">
     {auth_style}
 </head>
 <body>
-<div class="auth-box">
-    <div class="page-icon"><i class="fas fa-user-graduate"></i></div>
-    <h2>Welcome Back</h2>
-    
-    {{% with messages = get_flashed_messages() %}}
-      {{% if messages %}}
-      <div class="flash error"><i class="fas fa-exclamation-circle"></i> {{{{ messages[0] }}}}</div>
-      {{% endif %}}
-    {{% endwith %}}
-    
-    <form method="POST">
-        <div class="input-group">
-            <input type="text" name="student_id" placeholder="Student ID" required>
-            <i class="fas fa-id-card"></i>
+<div class="auth-shell">
+    <aside class="auth-aside">
+        <div style="position:relative; z-index:1;">
+            <a href="/login" style="text-decoration:none;">{cliniq_logo_dark}</a>
         </div>
-        <div class="input-group">
-            <input type="password" name="password" placeholder="Password" required>
-            <i class="fas fa-lock"></i>
+        <div class="auth-aside-inner">
+            <h2>Your cohort standing, clearly laid out.</h2>
+            <p class="auth-aside-lead">Track verified grades, cumulative rank progress, fifth-year targets, and residency placement records in one workspace.</p>
+            {_auth_aside_features}
         </div>
-        <button type="submit">LOGIN</button>
-    </form>
-    
-    <div class="links">
-        <p>New Student? <a href="/register">Create Account</a></p>
-    </div>
+        <div class="auth-aside-foot">CliniQ Ranking - Designed and coded by Abdo Hamdy Aly</div>
+    </aside>
+
+    <header class="auth-topbar">
+        <a href="/login" style="text-decoration:none;">{cliniq_logo_dark}</a>
+    </header>
+
+    <main class="auth-stage">
+        <div class="auth-card">
+            <nav class="mode-switch" aria-label="Authentication mode">
+                <a href="/login" class="active" aria-current="page">Sign in</a>
+                <a href="/register">Create account</a>
+            </nav>
+
+            <h1>Sign in</h1>
+            <p class="auth-subtitle">Welcome back to CliniQ Ranking.</p>
+
+            {{% with messages = get_flashed_messages(with_categories=true) %}}
+              {{% if messages %}}
+                {{% for cat, msg in messages %}}
+                <div class="flash {{{{ 'success' if cat == 'success' else 'error' }}}}">{{{{ msg }}}}</div>
+                {{% endfor %}}
+              {{% endif %}}
+            {{% endwith %}}
+
+            <form method="POST" autocomplete="on">
+                <div class="field">
+                    <label for="student_id">Student ID</label>
+                    <input id="student_id" type="text" name="student_id" placeholder="Enter your seat number" required autofocus>
+                </div>
+                <div class="field">
+                    <label for="password">Password</label>
+                    <div class="field-wrap">
+                        <input id="password" type="password" name="password" placeholder="Enter your password" required style="padding-right:64px;">
+                        <button type="button" class="pw-toggle" onclick="togglePw('password', this)">Show</button>
+                    </div>
+                </div>
+                <button type="submit" class="primary-btn">Sign in</button>
+            </form>
+        </div>
+        <p class="auth-foot">New student? <a href="/register">Create an account</a></p>
+    </main>
 </div>
+{_pw_toggle_js}
 </body>
 </html>"""
 
-# تحديث صفحة التسجيل لتستخدم نفس الستايل الاحترافي
 register_html = f"""<!doctype html>
 <html lang="en">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Register - AFM 27</title>
+    <title>Create account - CliniQ Ranking</title>
+    <link rel="icon" type="image/png" href="{{{{ url_for('static', filename='logoTB.png') }}}}">
     {auth_style}
 </head>
 <body>
-<div class="auth-box">
-    <div class="page-icon"><i class="fas fa-user-plus"></i></div>
-    <h2>Create Account</h2>
-    
-    {{% with messages = get_flashed_messages() %}}
-      {{% if messages %}}
-      <div class="flash error"><i class="fas fa-exclamation-triangle"></i> {{{{ messages[0] }}}}</div>
-      {{% endif %}}
-    {{% endwith %}}
-    
-    <form method="POST">
-        <div class="input-group">
-            <input type="text" name="student_id" placeholder="Student ID (رقم الجلوس)" required>
-            <i class="fas fa-id-card"></i>
+<div class="auth-shell">
+    <aside class="auth-aside">
+        <div style="position:relative; z-index:1;">
+            <a href="/login" style="text-decoration:none;">{cliniq_logo_dark}</a>
         </div>
-        
-        <div class="input-group">
-            <input type="password" name="password" placeholder="Choose Password" required>
-            <i class="fas fa-lock"></i>
+        <div class="auth-aside-inner">
+            <h2>One account for the full cohort record.</h2>
+            <p class="auth-aside-lead">Register with your official student seat number to unlock your transcript, charts, calculators, and residency history.</p>
+            {_auth_aside_features}
         </div>
-        
-        <button type="submit">REGISTER</button>
-    </form>
-    
-    <div class="links">
-        <p>Already have an account? <a href="/login">Login</a></p>
-    </div>
-    
-    <p style="margin-top:20px; font-size:12px; color:#e53935; background:#ffebee; padding:5px; border-radius:5px;">
-        <i class="fas fa-info-circle"></i> Please use your REAL Student ID.
-    </p>
+        <div class="auth-aside-foot">CliniQ Ranking - Designed and coded by Abdo Hamdy Aly</div>
+    </aside>
+
+    <header class="auth-topbar">
+        <a href="/login" style="text-decoration:none;">{cliniq_logo_dark}</a>
+    </header>
+
+    <main class="auth-stage">
+        <div class="auth-card">
+            <nav class="mode-switch" aria-label="Authentication mode">
+                <a href="/login">Sign in</a>
+                <a href="/register" class="active" aria-current="page">Create account</a>
+            </nav>
+
+            <h1>Create account</h1>
+            <p class="auth-subtitle">Use your official seat number to verify your record.</p>
+
+            {{% with messages = get_flashed_messages(with_categories=true) %}}
+              {{% if messages %}}
+                {{% for cat, msg in messages %}}
+                <div class="flash {{{{ 'success' if cat == 'success' else 'error' }}}}">{{{{ msg }}}}</div>
+                {{% endfor %}}
+              {{% endif %}}
+            {{% endwith %}}
+
+            <form method="POST">
+                <div class="field">
+                    <label for="student_id">Student ID (seat number)</label>
+                    <input id="student_id" type="text" name="student_id" placeholder="e.g. 1024" required autofocus>
+                </div>
+                <div class="field">
+                    <label for="password">Password</label>
+                    <div class="field-wrap">
+                        <input id="password" type="password" name="password" placeholder="Choose a password" required style="padding-right:64px;">
+                        <button type="button" class="pw-toggle" onclick="togglePw('password', this)">Show</button>
+                    </div>
+                </div>
+                <button type="submit" class="primary-btn">Create account</button>
+            </form>
+
+            <div class="auth-note">Please register using your real Student ID so your transcript matches accurately.</div>
+        </div>
+        <p class="auth-foot">Already registered? <a href="/login">Sign in</a></p>
+    </main>
 </div>
+{_pw_toggle_js}
 </body>
 </html>"""
 
-# صفحة دفع احترافية (Payment Pro)
+reset_password_html = f"""<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Reset password - CliniQ Ranking</title>
+    <link rel="icon" type="image/png" href="{{{{ url_for('static', filename='logoTB.png') }}}}">
+    {auth_style}
+</head>
+<body>
+<div class="auth-shell">
+    <aside class="auth-aside">
+        <div style="position:relative; z-index:1;">
+            <a href="/login" style="text-decoration:none;">{cliniq_logo_dark}</a>
+        </div>
+        <div class="auth-aside-inner">
+            <h2>Secure access back to your account.</h2>
+            <p class="auth-aside-lead">Choose a new password below. Your academic history and activation status remain unchanged.</p>
+            {_auth_aside_features}
+        </div>
+        <div class="auth-aside-foot">CliniQ Ranking - Designed and coded by Abdo Hamdy Aly</div>
+    </aside>
+
+    <header class="auth-topbar">
+        <a href="/login" style="text-decoration:none;">{cliniq_logo_dark}</a>
+    </header>
+
+    <main class="auth-stage">
+        <div class="auth-card">
+            {{% if invalid_reason %}}
+                <h1>Link unavailable</h1>
+                <p class="auth-subtitle">{{{{ invalid_reason }}}}</p>
+                <a href="/login" class="primary-btn" style="display:flex;align-items:center;justify-content:center;text-decoration:none;">Back to sign in</a>
+            {{% else %}}
+                <h1>Set new password</h1>
+                <p class="auth-subtitle">Resetting password for Student ID <strong>{{{{ student_id }}}}</strong>.</p>
+
+                {{% if error_msg %}}
+                <div class="flash error">{{{{ error_msg }}}}</div>
+                {{% endif %}}
+
+                <form method="POST">
+                    <div class="field">
+                        <label for="new_password">New password</label>
+                        <div class="field-wrap">
+                            <input id="new_password" type="password" name="password" minlength="4" placeholder="At least 4 characters" required autofocus style="padding-right:64px;">
+                            <button type="button" class="pw-toggle" onclick="togglePw('new_password', this)">Show</button>
+                        </div>
+                    </div>
+                    <div class="field">
+                        <label for="confirm_password">Confirm new password</label>
+                        <div class="field-wrap">
+                            <input id="confirm_password" type="password" name="confirm_password" minlength="4" placeholder="Re-enter your password" required style="padding-right:64px;">
+                            <button type="button" class="pw-toggle" onclick="togglePw('confirm_password', this)">Show</button>
+                        </div>
+                    </div>
+                    <button type="submit" class="primary-btn">Save password and sign in</button>
+                </form>
+            {{% endif %}}
+        </div>
+        <p class="auth-foot"><a href="/login">Return to sign in</a></p>
+    </main>
+</div>
+{_pw_toggle_js}
+</body>
+</html>"""
+
 payment_html = f"""<!doctype html>
 <html lang="en">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Activation - AFM 27</title>
-    {auth_style}
+    <title>Activate Account - CliniQ Ranking</title>
+    <link rel="icon" type="image/png" href="{{{{ url_for('static', filename='logoTB.png') }}}}">
+    {cliniq_fonts}
     <style>
-        /* ستايل خاص بكارت فودافون كاش */
-        .vf-card {{
-            background: linear-gradient(135deg, #e53935 0%, #c62828 100%);
-            color: white;
-            padding: 25px;
-            border-radius: 16px;
-            margin-bottom: 30px;
-            box-shadow: 0 10px 25px rgba(229, 57, 53, 0.3);
-            position: relative;
-            overflow: hidden;
-            text-align: left;
-        }}
-        
-        /* لمعة جمالية على الكارت */
-        .vf-card::after {{
-            content: '';
-            position: absolute;
-            top: -50%; left: -50%; width: 200%; height: 200%;
-            background: rgba(255,255,255,0.1);
-            transform: rotate(30deg);
-            pointer-events: none;
-        }}
-
-        .vf-title {{ font-size: 14px; opacity: 0.9; margin-bottom: 5px; display: flex; align-items: center; gap: 8px; }}
-        .vf-number {{ font-size: 26px; font-weight: 700; letter-spacing: 2px; text-shadow: 1px 1px 2px rgba(0,0,0,0.2); font-family: 'Courier New', monospace; }}
-        
-        .divider {{
-            display: flex; align-items: center; text-align: center; color: #a0aec0; margin: 25px 0;
-        }}
-        .divider::before, .divider::after {{
-            content: ''; flex: 1; border-bottom: 1px solid #e2e8f0;
-        }}
-        .divider span {{ padding: 0 15px; font-size: 14px; font-weight: 600; }}
-
-        .helper-text {{ text-align: left; font-size: 14px; color: #4a5568; margin-bottom: 8px; font-weight: 600; }}
+    {cliniq_tokens_css}
+    body {{
+        min-height: 100dvh;
+        background-color: var(--bg);
+        color: var(--ink);
+        padding: 28px 16px 48px;
+        direction: ltr;
+    }}
+    .pay-wrap {{
+        max-width: 480px;
+        margin: 0 auto;
+    }}
+    .pay-header {{
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        margin-bottom: 20px;
+    }}
+    .pay-logout {{
+        font-size: 13px;
+        font-weight: 600;
+        color: var(--danger);
+        text-decoration: none;
+        padding: 7px 12px;
+        border-radius: 8px;
+        border: 1px solid var(--border);
+        background-color: var(--surface);
+        transition: background-color 0.15s ease;
+    }}
+    .pay-logout:hover {{ background-color: var(--danger-bg); }}
+    .pay-surface {{
+        background-color: var(--surface);
+        border: 1px solid var(--border);
+        border-radius: 16px;
+        padding: 26px 24px;
+        box-shadow: 0 8px 30px rgba(28, 67, 115, 0.06);
+    }}
+    .pay-title {{
+        font-family: var(--font-display);
+        font-size: 22px;
+        font-weight: 700;
+        letter-spacing: -0.02em;
+        margin: 0 0 6px;
+        color: var(--ink);
+    }}
+    .pay-desc {{
+        font-size: 14px;
+        color: var(--muted-ink);
+        line-height: 1.55;
+        margin: 0 0 18px;
+    }}
+    .price-banner {{
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        padding: 12px 14px;
+        border-radius: 12px;
+        background-color: var(--primary-50);
+        border: 1px solid var(--primary-200);
+        margin-bottom: 20px;
+        font-size: 14px;
+        color: var(--primary-800);
+    }}
+    .price-banner strong {{
+        font-family: var(--font-display);
+        font-size: 18px;
+        color: var(--primary-700);
+    }}
+    .step-section {{
+        padding: 18px 0;
+        border-top: 1px solid var(--border);
+    }}
+    .step-label {{
+        font-size: 14px;
+        font-weight: 600;
+        color: var(--ink);
+        margin-bottom: 12px;
+        display: flex;
+        align-items: center;
+        gap: 8px;
+    }}
+    .step-index {{
+        width: 22px;
+        height: 22px;
+        border-radius: 50%;
+        background-color: var(--primary-600);
+        color: var(--on-primary);
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        font-size: 12px;
+        font-weight: 700;
+    }}
+    .method-tabs {{
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 4px;
+        background-color: var(--surface-muted);
+        padding: 4px;
+        border-radius: 10px;
+        margin-bottom: 14px;
+    }}
+    .method-tab {{
+        border: none;
+        background: transparent;
+        padding: 9px 10px;
+        border-radius: 7px;
+        font-family: var(--font-body);
+        font-size: 13px;
+        font-weight: 600;
+        color: var(--muted-ink);
+        cursor: pointer;
+        transition: background-color 0.15s ease, color 0.15s ease;
+    }}
+    .method-tab.active-insta {{ background-color: var(--surface); color: var(--instapay); box-shadow: 0 1px 4px rgba(0,0,0,0.08); }}
+    .method-tab.active-vf {{ background-color: var(--surface); color: var(--vfcash); box-shadow: 0 1px 4px rgba(0,0,0,0.08); }}
+    .method-body {{
+        text-align: center;
+        padding: 6px 0 2px;
+    }}
+    .method-sub {{
+        font-size: 13px;
+        color: var(--muted-ink);
+        margin: 8px 0 12px;
+    }}
+    .pay-action-btn {{
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        width: 100%;
+        height: 44px;
+        border-radius: 10px;
+        color: var(--on-primary);
+        font-size: 14px;
+        font-weight: 600;
+        text-decoration: none;
+        transition: opacity 0.15s ease;
+    }}
+    .pay-action-btn:hover {{ opacity: 0.92; }}
+    .pay-action-btn.insta {{ background-color: var(--instapay); }}
+    .pay-action-btn.vf {{ background-color: var(--vfcash); }}
+    .copy-row {{
+        margin-top: 10px;
+        background-color: var(--surface-muted);
+        border: 1px solid var(--border);
+        border-radius: 9px;
+        padding: 8px 10px;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        text-align: left;
+    }}
+    .copy-val {{
+        font-family: var(--font-mono);
+        font-size: 12px;
+        color: var(--ink);
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        min-width: 0;
+        flex: 1;
+    }}
+    .copy-val.big {{ font-size: 15px; font-weight: 700; }}
+    .copy-caption {{
+        display: block;
+        font-size: 12px;
+        font-weight: 600;
+        color: var(--muted-ink);
+    }}
+    .copy-btn {{
+        border: 1px solid var(--border);
+        background-color: var(--surface);
+        color: var(--ink);
+        border-radius: 7px;
+        padding: 5px 11px;
+        font-family: var(--font-body);
+        font-size: 12px;
+        font-weight: 600;
+        cursor: pointer;
+        flex-shrink: 0;
+        transition: background-color 0.15s ease;
+    }}
+    .copy-btn:hover {{ background-color: var(--primary-50); }}
+    .dropzone {{
+        border: 1.5px dashed var(--border);
+        border-radius: 12px;
+        padding: 20px 14px;
+        text-align: center;
+        background-color: var(--bg);
+        cursor: pointer;
+        transition: border-color 0.15s ease, background-color 0.15s ease;
+    }}
+    .dropzone:hover, .dropzone.has-file {{
+        border-color: var(--primary-600);
+        background-color: var(--primary-50);
+    }}
+    .preview-wrap {{
+        display: flex;
+        align-items: center;
+        gap: 12px;
+        text-align: left;
+    }}
+    .preview-img {{
+        width: 56px;
+        height: 76px;
+        border-radius: 8px;
+        object-fit: cover;
+        border: 1px solid var(--border);
+        flex-shrink: 0;
+    }}
+    .verify-btn {{
+        margin-top: 12px;
+        width: 100%;
+        height: 44px;
+        border: none;
+        border-radius: 10px;
+        background-color: var(--primary-600);
+        color: var(--on-primary);
+        font-family: var(--font-body);
+        font-size: 14px;
+        font-weight: 600;
+        cursor: pointer;
+        transition: background-color 0.15s ease, opacity 0.15s ease;
+    }}
+    .verify-btn:hover {{ background-color: var(--primary-700); }}
+    .verify-btn:disabled {{ opacity: 0.55; cursor: not-allowed; }}
+    .result-banner {{
+        margin-top: 12px;
+        padding: 12px 14px;
+        border-radius: 10px;
+        font-size: 13px;
+        line-height: 1.5;
+        display: none;
+    }}
+    .result-banner.approved {{ display: block; background-color: var(--success-bg); color: var(--success); border: 1px solid var(--success-border); }}
+    .result-banner.pending_review, .result-banner.flagged {{ display: block; background-color: var(--warning-bg); color: var(--warning); border: 1px solid var(--warning-border); }}
+    .result-banner.rejected {{ display: block; background-color: var(--danger-bg); color: var(--danger); border: 1px solid var(--danger-border); }}
+    .prior-notice {{
+        margin-bottom: 16px;
+        padding: 11px 13px;
+        border-radius: 10px;
+        background-color: var(--warning-bg);
+        border: 1px solid var(--warning-border);
+        color: var(--warning);
+        font-size: 13px;
+        line-height: 1.5;
+    }}
+    .support-foot {{
+        margin-top: 16px;
+        text-align: center;
+        font-size: 13px;
+        color: var(--muted-ink);
+    }}
+    .support-foot a {{
+        color: var(--primary-600);
+        font-weight: 600;
+        text-decoration: none;
+    }}
+    .support-foot a:hover {{ text-decoration: underline; }}
     </style>
 </head>
 <body>
-<div class="auth-box">
-    <div style="margin-bottom: 20px;">
-        <i class="fas fa-crown fa-3x" style="color: #ffc107;"></i> 
-    </div>
+<div class="pay-wrap">
+    <header class="pay-header">
+        <a href="/payment" style="text-decoration:none;">{cliniq_logo_light}</a>
+        <a href="/logout" class="pay-logout">Sign out</a>
+    </header>
 
-    <h2>Unlock Results</h2>
-    <p style="color: #718096; margin-bottom: 25px; line-height: 1.6;">
-        To access the full analysis, please transfer <strong>100 EGP</strong>.
-    </p>
+    <main class="pay-surface">
+        <h1 class="pay-title">Unlock CliniQ Ranking</h1>
+        <p class="pay-desc">Send a one-time transfer via InstaPay or Vodafone Cash and upload the screenshot for automatic AI activation.</p>
 
-    <div class="vf-card">
-        <div class="vf-title"><i class="fas fa-wallet"></i> Vodafone Cash</div>
-        <div class="vf-number">01002180473</div>
-    </div>
+        <div class="price-banner">
+            <span>One-time cohort access</span>
+            <strong>{{{{ price_egp }}}} EGP</strong>
+        </div>
 
-    {{% with messages = get_flashed_messages() %}}
-      {{% if messages %}}
-      <div class="flash success">
-        <i class="fas fa-check-circle"></i> {{{{ messages[0] }}}}
-      </div>
-      {{% endif %}}
-    {{% endwith %}}
-    
-    <form method="POST">
-        <button type="submit" style="background:#4caf50;">
-            Confirm Payment Sent <i class="fas fa-check" style="margin-left:5px;"></i>
-        </button>
-    </form>
-    
-    <div class="divider"><span>THEN</span></div>
+        {{% if latest_submission and latest_submission.status in ['pending_review', 'flagged'] %}}
+        <div class="prior-notice">
+            You have a previous receipt queued for review{{% if latest_submission.reference_number %}} (Ref: <strong>{{{{ latest_submission.reference_number }}}}</strong>){{% endif %}}. Access unlocks once approved.
+        </div>
+        {{% endif %}}
 
-    <a href="https://t.me/Abdo_Hamdi6" target="_blank" class="telegram-btn">
-        <i class="fab fa-telegram-plane fa-lg"></i> Contact Admin on Telegram
-    </a>
+        <section class="step-section">
+            <div class="step-label"><span class="step-index">1</span> Send {{{{ price_egp }}}} EGP</div>
+            <div class="method-tabs" role="tablist">
+                <button type="button" id="tabInsta" class="method-tab active-insta" onclick="switchMethod('instapay')">InstaPay</button>
+                <button type="button" id="tabVf" class="method-tab" onclick="switchMethod('vfcash')">Vodafone Cash</button>
+            </div>
 
-    <div class="links" style="margin-top: 25px;">
-        <a href="/logout" style="color: #e53935; font-size: 14px; display: inline-flex; align-items: center; gap: 5px;">
-            <i class="fas fa-sign-out-alt"></i> Logout
-        </a>
+            <div id="panelInsta" class="method-body">
+                <svg viewBox="0 0 184 36" style="height:24px;width:auto;" aria-label="InstaPay">
+                    <text x="0" y="27" font-family="Inter, Arial, sans-serif" font-size="24" font-weight="800" font-style="italic" letter-spacing="-0.5" fill="#5B2D90">INSTA</text>
+                    <path d="M84 8 L94 18 L84 28 L89 28 L99 18 L89 8 Z" fill="#F47B20" />
+                    <path d="M93 8 L103 18 L93 28 L98 28 L108 18 L98 8 Z" fill="#F47B20" opacity="0.82" />
+                    <text x="109" y="27" font-family="Inter, Arial, sans-serif" font-size="24" font-weight="800" font-style="italic" letter-spacing="-0.5" fill="#5B2D90">PAY</text>
+                </svg>
+                <div class="method-sub">Opens directly in the InstaPay app with the recipient filled in.</div>
+                <a href="{{{{ instapay_link }}}}" target="_blank" rel="noopener noreferrer" class="pay-action-btn insta">Pay {{{{ price_egp }}}} EGP with InstaPay</a>
+                <div class="copy-row">
+                    <span class="copy-val">{{{{ instapay_link }}}}</span>
+                    <button type="button" class="copy-btn" onclick="copyText('{{{{ instapay_link }}}}', this)">Copy</button>
+                </div>
+            </div>
+
+            <div id="panelVf" class="method-body" style="display:none;">
+                <div style="display:inline-flex;align-items:center;gap:8px;">
+                    <svg viewBox="0 0 36 36" style="height:26px;width:26px;" aria-label="Vodafone Cash">
+                        <circle cx="18" cy="18" r="18" fill="#E60000" />
+                        <path d="M21.2 7.5c-5.8 0-10.2 4.4-10.2 10.1 0 5.6 4.1 9.9 9.5 9.9 4.7 0 8.2-3.4 8.2-7.8 0-3.9-2.8-6.6-6.7-6.6-1.5 0-2.8.4-3.7 1.1.4-2.5 2-4.3 4.4-4.9.6-.2 1-.7 1-1.3 0-.8-.7-1.5-1.5-1.5h-1z" fill="#FFFFFF" />
+                        <circle cx="20.7" cy="19.9" r="3.4" fill="#E60000" />
+                    </svg>
+                    <span style="font-size:18px;font-weight:800;color:#e60000;">vodafone Cash</span>
+                </div>
+                <div class="method-sub">Pay through the link or transfer to the wallet number below.</div>
+                <a href="{{{{ vfcash_link }}}}" target="_blank" rel="noopener noreferrer" class="pay-action-btn vf">Pay {{{{ price_egp }}}} EGP with Vodafone Cash</a>
+                <div class="copy-row">
+                    <div style="min-width:0;flex:1;">
+                        <span class="copy-caption">Wallet number</span>
+                        <span class="copy-val big">{{{{ vfcash_number }}}}</span>
+                    </div>
+                    <button type="button" class="copy-btn" onclick="copyText('{{{{ vfcash_number }}}}', this)">Copy</button>
+                </div>
+                <div class="copy-row">
+                    <span class="copy-val">{{{{ vfcash_link }}}}</span>
+                    <button type="button" class="copy-btn" onclick="copyText('{{{{ vfcash_link }}}}', this)">Copy</button>
+                </div>
+            </div>
+        </section>
+
+        <section class="step-section" style="padding-bottom:0;">
+            <div class="step-label"><span class="step-index">2</span> Upload transfer screenshot</div>
+            <input type="file" id="receiptInput" accept="image/png,image/jpeg,image/jpg,image/webp" style="display:none;">
+            <div id="dropzone" class="dropzone" role="button" tabindex="0" onclick="document.getElementById('receiptInput').click()" onkeydown="if(event.key==='Enter'||event.key===' ')document.getElementById('receiptInput').click()">
+                <div id="dropPlaceholder">
+                    <div style="font-size:14px;font-weight:600;color:var(--ink);">Choose InstaPay or Vodafone Cash screenshot</div>
+                    <div style="font-size:13px;color:var(--muted-ink);margin-top:4px;">Cropped mobile screenshots are supported.</div>
+                </div>
+                <div id="dropPreview" class="preview-wrap" style="display:none;">
+                    <img id="previewImg" class="preview-img" alt="Receipt preview">
+                    <div style="min-width:0;flex:1;">
+                        <div id="previewName" style="font-size:13px;font-weight:600;color:var(--ink);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;"></div>
+                        <div style="font-size:12px;color:var(--primary-600);margin-top:4px;">Select to change screenshot</div>
+                    </div>
+                </div>
+            </div>
+
+            <button type="button" id="verifyBtn" class="verify-btn" disabled onclick="submitReceipt()">Verify and unlock instantly</button>
+            <div id="resultBanner" class="result-banner" role="status"></div>
+        </section>
+    </main>
+
+    <div class="support-foot">
+        Need help? <a href="https://t.me/Abdo_Hamdi6" target="_blank" rel="noopener noreferrer">Contact admin on Telegram</a>
     </div>
 </div>
+
+<script>
+let compressedDataUrl = null;
+let isCompressing = false;
+let isSubmitting = false;
+
+function switchMethod(method) {{
+    const isInsta = method === 'instapay';
+    document.getElementById('panelInsta').style.display = isInsta ? 'block' : 'none';
+    document.getElementById('panelVf').style.display = isInsta ? 'none' : 'block';
+    document.getElementById('tabInsta').className = 'method-tab' + (isInsta ? ' active-insta' : '');
+    document.getElementById('tabVf').className = 'method-tab' + (!isInsta ? ' active-vf' : '');
+}}
+
+function copyText(text, btn) {{
+    navigator.clipboard.writeText(text).then(() => {{
+        const orig = btn.textContent;
+        btn.textContent = 'Copied';
+        setTimeout(() => btn.textContent = orig, 1800);
+    }}).catch(() => {{
+        window.prompt('Copy value:', text);
+    }});
+}}
+
+async function compressReceiptFile(file) {{
+    const objectUrl = URL.createObjectURL(file);
+    try {{
+        const img = await new Promise((resolve, reject) => {{
+            const el = new Image();
+            el.onload = () => resolve(el);
+            el.onerror = () => reject(new Error('Could not read the selected image file.'));
+            el.src = objectUrl;
+        }});
+        const maxDim = 1280;
+        const scale = Math.min(1, maxDim / Math.max(img.width, img.height, 1));
+        const width = Math.max(1, Math.round(img.width * scale));
+        const height = Math.max(1, Math.round(img.height * scale));
+        const canvas = document.createElement('canvas');
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext('2d');
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, width, height);
+        ctx.drawImage(img, 0, 0, width, height);
+        let quality = 0.82;
+        let dataUrl = canvas.toDataURL('image/jpeg', quality);
+        while (dataUrl.length > 480000 && quality > 0.45) {{
+            quality -= 0.1;
+            dataUrl = canvas.toDataURL('image/jpeg', quality);
+        }}
+        return dataUrl;
+    }} finally {{
+        URL.revokeObjectURL(objectUrl);
+    }}
+}}
+
+function escapeHtml(s) {{
+    return String(s || '').replace(/[&<>"']/g, c => ({{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}}[c]));
+}}
+
+function showBanner(status, message, ref) {{
+    const banner = document.getElementById('resultBanner');
+    banner.className = 'result-banner ' + status;
+    let html = escapeHtml(message);
+    if (ref) {{
+        html += '<div style="margin-top:4px;font-family:var(--font-mono);font-size:12px;">Ref: ' + escapeHtml(ref) + '</div>';
+    }}
+    banner.innerHTML = html;
+}}
+
+document.getElementById('receiptInput').addEventListener('change', async function(e) {{
+    const file = e.target.files && e.target.files[0];
+    if (!file) return;
+    isCompressing = true;
+    document.getElementById('verifyBtn').disabled = true;
+    document.getElementById('resultBanner').className = 'result-banner';
+    try {{
+        compressedDataUrl = await compressReceiptFile(file);
+        document.getElementById('previewImg').src = compressedDataUrl;
+        document.getElementById('previewName').textContent = file.name;
+        document.getElementById('dropPlaceholder').style.display = 'none';
+        document.getElementById('dropPreview').style.display = 'flex';
+        document.getElementById('dropzone').classList.add('has-file');
+        document.getElementById('verifyBtn').disabled = false;
+    }} catch (err) {{
+        compressedDataUrl = null;
+        showBanner('rejected', err.message || 'Could not read image.');
+    }} finally {{
+        isCompressing = false;
+    }}
+}});
+
+async function submitReceipt() {{
+    if (!compressedDataUrl || isCompressing || isSubmitting) return;
+    isSubmitting = true;
+    const btn = document.getElementById('verifyBtn');
+    btn.disabled = true;
+    btn.textContent = 'Verifying receipt...';
+    try {{
+        const res = await fetch('/payment/verify', {{
+            method: 'POST',
+            headers: {{ 'Content-Type': 'application/json' }},
+            body: JSON.stringify({{ imageDataUrl: compressedDataUrl }}),
+        }});
+        const data = await res.json().catch(() => ({{}}));
+        if (!res.ok) {{
+            showBanner('rejected', data.message || 'Verification failed. Please try again.');
+            btn.disabled = false;
+            btn.textContent = 'Verify and unlock instantly';
+            return;
+        }}
+        showBanner(data.status || 'pending_review', data.message || '', data.referenceNumber);
+        if (data.status === 'approved' || data.unlocked) {{
+            btn.textContent = 'Account activated, redirecting...';
+            setTimeout(() => {{ window.location.href = '/'; }}, 1000);
+        }} else {{
+            btn.disabled = false;
+            btn.textContent = 'Upload another receipt';
+        }}
+    }} catch (err) {{
+        showBanner('rejected', 'Network error. Please try again.');
+        btn.disabled = false;
+        btn.textContent = 'Verify and unlock instantly';
+    }} finally {{
+        isSubmitting = false;
+    }}
+}}
+</script>
 </body>
 </html>"""
 
-admin_html = """
-<!doctype html>
-<html>
-<head><title>Admin Panel</title><style>body{font-family:'Arial';padding:20px;background:#f0f4f8}.container{max-width:1000px;margin:auto;background:white;padding:20px;border-radius:10px;box-shadow:0 4px 15px rgba(0,0,0,0.1)}table{width:100%;border-collapse:collapse;margin-top:20px}th,td{padding:12px;border-bottom:1px solid #ddd;text-align:center}th{background:#333;color:white}.btn{padding:8px 15px;color:white;text-decoration:none;border-radius:5px;border:none;cursor:pointer}.approve{background:green}.logout{background:red;float:right}form{margin:20px 0;background:#e3f2fd;padding:15px;border-radius:8px;}</style></head>
+admin_html = f"""<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Admin Panel - CliniQ Ranking</title>
+    <link rel="icon" type="image/png" href="{{{{ url_for('static', filename='logoTB.png') }}}}">
+    {cliniq_fonts}
+    <style>
+    {cliniq_tokens_css}
+    body {{
+        background-color: var(--bg);
+        color: var(--ink);
+        padding: 24px 16px 48px;
+    }}
+    .admin-wrap {{
+        max-width: 1200px;
+        margin: 0 auto;
+    }}
+    .admin-header {{
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        flex-wrap: wrap;
+        gap: 12px;
+        background-color: var(--surface);
+        border: 1px solid var(--border);
+        border-radius: 14px;
+        padding: 16px 22px;
+        margin-bottom: 20px;
+    }}
+    .header-actions {{ display: flex; gap: 8px; flex-wrap: wrap; }}
+    .btn {{
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        padding: 9px 15px;
+        border-radius: 9px;
+        border: 1px solid transparent;
+        font-family: var(--font-body);
+        font-size: 13px;
+        font-weight: 600;
+        text-decoration: none;
+        cursor: pointer;
+        transition: background-color 0.15s ease, border-color 0.15s ease;
+    }}
+    .btn-primary {{ background-color: var(--primary-600); color: var(--on-primary); }}
+    .btn-primary:hover {{ background-color: var(--primary-700); }}
+    .btn-outline {{ background-color: var(--surface); color: var(--ink); border-color: var(--border); }}
+    .btn-outline:hover {{ background-color: var(--surface-muted); }}
+    .btn-success {{ background-color: var(--success); color: var(--on-primary); }}
+    .btn-danger {{ background-color: var(--danger); color: var(--on-primary); }}
+    .btn-warn {{ background-color: var(--warning); color: var(--on-primary); }}
+    .flash {{
+        padding: 12px 16px;
+        border-radius: 10px;
+        margin-bottom: 16px;
+        font-size: 14px;
+        font-weight: 500;
+        border: 1px solid transparent;
+    }}
+    .flash.success {{ background-color: var(--success-bg); color: var(--success); border-color: var(--success-border); }}
+    .flash.error {{ background-color: var(--danger-bg); color: var(--danger); border-color: var(--danger-border); }}
+    .reset-link-box {{
+        background-color: var(--primary-50);
+        border: 1px solid var(--primary-200);
+        border-radius: 12px;
+        padding: 16px 18px;
+        margin-bottom: 20px;
+    }}
+    .reset-link-row {{
+        display: flex;
+        gap: 8px;
+        align-items: center;
+        flex-wrap: wrap;
+        margin-top: 10px;
+    }}
+    .reset-link-input {{
+        flex: 1;
+        min-width: 240px;
+        height: 40px;
+        padding: 0 12px;
+        border-radius: 8px;
+        border: 1px solid var(--primary-200);
+        background-color: var(--surface);
+        font-family: var(--font-mono);
+        font-size: 13px;
+        color: var(--ink);
+    }}
+    .admin-grid {{
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+        gap: 16px;
+        margin-bottom: 24px;
+    }}
+    .panel {{
+        background-color: var(--surface);
+        border: 1px solid var(--border);
+        border-radius: 14px;
+        padding: 20px;
+    }}
+    .panel h3 {{
+        font-family: var(--font-display);
+        font-size: 16px;
+        font-weight: 700;
+        margin: 0 0 6px;
+        color: var(--ink);
+    }}
+    .panel p {{
+        font-size: 13px;
+        color: var(--muted-ink);
+        margin: 0 0 14px;
+        line-height: 1.5;
+    }}
+    .panel-form {{
+        display: flex;
+        gap: 8px;
+        flex-wrap: wrap;
+    }}
+    .panel-input {{
+        flex: 1;
+        min-width: 140px;
+        height: 38px;
+        padding: 0 12px;
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        font-family: var(--font-body);
+        font-size: 14px;
+        color: var(--ink);
+    }}
+    .panel-input:focus {{
+        border-color: var(--primary-600);
+        outline: none;
+    }}
+    .table-wrap {{
+        overflow-x: auto;
+        margin-top: 12px;
+    }}
+    table {{
+        width: 100%;
+        border-collapse: collapse;
+        font-size: 14px;
+    }}
+    th, td {{
+        padding: 11px 10px;
+        border-bottom: 1px solid var(--border);
+        text-align: center;
+        vertical-align: middle;
+    }}
+    th {{
+        background-color: var(--surface-muted);
+        color: var(--ink);
+        font-weight: 600;
+        font-size: 13px;
+    }}
+    .badge {{
+        padding: 4px 10px;
+        border-radius: 999px;
+        font-size: 12px;
+        font-weight: 600;
+        display: inline-block;
+    }}
+    .badge-approved {{ background-color: var(--success-bg); color: var(--success); }}
+    .badge-pending_review {{ background-color: var(--warning-bg); color: var(--warning); }}
+    .badge-flagged {{ background-color: var(--danger-bg); color: var(--danger); }}
+    .badge-rejected {{ background-color: var(--surface-muted); color: var(--muted-ink); }}
+    .thumb {{
+        width: 52px;
+        height: 68px;
+        object-fit: cover;
+        border-radius: 6px;
+        border: 1px solid var(--border);
+        cursor: pointer;
+    }}
+    .modal {{
+        display: none;
+        position: fixed;
+        inset: 0;
+        background-color: rgba(15, 23, 42, 0.8);
+        z-index: 999;
+        align-items: center;
+        justify-content: center;
+        padding: 20px;
+    }}
+    .modal img {{
+        max-width: 92%;
+        max-height: 90vh;
+        border-radius: 10px;
+        background-color: var(--surface);
+    }}
+    </style>
+</head>
 <body>
-    <div class="container">
-        <h1 style="display:inline-block">👮 Admin Panel</h1>
-        <a href="/logout" class="btn logout">Logout</a>
-        <a href="/" class="btn" style="background:#2196f3; margin-left:10px;">View Site</a>
-        
-        <form method="POST" action="/admin/preapprove">
-            <h3>⚡ Pre-Approve ID (Auto-Activate)</h3>
-            <p style="margin:5px 0; font-size:14px; color:#555;">Enter ID here. When this student registers, they will be active immediately.</p>
-            <input type="text" name="student_id" placeholder="Student ID" required style="padding:8px; width:200px;">
-            <button type="submit" class="btn approve">Add to Whitelist</button>
-        </form>
+<div class="admin-wrap">
+    <header class="admin-header">
+        <a href="/" style="text-decoration:none;">{cliniq_logo_light}</a>
+        <div class="header-actions">
+            <a href="/" class="btn btn-outline">View site</a>
+            <a href="/residency?year=2026" class="btn btn-outline">Residency</a>
+            <a href="/logout" class="btn btn-danger">Sign out</a>
+        </div>
+    </header>
 
-        <form method="POST" action="/admin/reset_password" style="background:#fff3e0; border-left: 5px solid #ff9800;">
-            <h3>🔑 Reset Password</h3>
-            <p style="margin:5px 0; font-size:14px; color:#555;">Enter ID to reset their password to <strong>123456</strong></p>
-            <input type="text" name="student_id" placeholder="Student ID" required style="padding:8px; width:200px;">
-            <button type="submit" class="btn" style="background:#ff9800;">Reset to 123456</button>
-        </form>
+    {{% with messages = get_flashed_messages(with_categories=true) %}}
+      {{% if messages %}}
+        {{% for cat, msg in messages %}}
+        <div class="flash {{{{ 'success' if cat == 'success' else 'error' }}}}">{{{{ msg }}}}</div>
+        {{% endfor %}}
+      {{% endif %}}
+    {{% endwith %}}
 
-        <h3>📋 Pending Requests</h3>
-        {% if requests %}
-        <table>
-            <tr><th>Student ID</th><th>Status</th><th>Action</th></tr>
-            {% for req in requests %}
-            <tr>
-                <td>{{ req.user.student_id }}</td>
-                <td>{{ req.status }}</td>
-                <td><a href="/approve/{{ req.id }}" class="btn approve">✅ Approve</a></td>
-            </tr>
-            {% endfor %}
-        </table>
-        {% else %}
-            <p>No pending requests.</p>
-        {% endif %}
+    {{% if reset_link %}}
+    <div class="reset-link-box">
+        <div style="font-weight:700;font-size:15px;color:var(--primary-800);">Direct password reset link generated for Student ID {{{{ reset_link_student_id }}}}</div>
+        <div style="font-size:13px;color:var(--muted-ink);margin-top:4px;">Valid once for 24 hours. Opening it lets the student set a new password and signs them in automatically.</div>
+        <div class="reset-link-row">
+            <input type="text" id="generatedResetUrl" class="reset-link-input" value="{{{{ reset_link }}}}" readonly>
+            <button type="button" class="btn btn-primary" onclick="copyResetLink(this)">Copy link</button>
+        </div>
     </div>
+    {{% endif %}}
+
+    <section class="admin-grid">
+        <div class="panel">
+            <h3>Direct password reset link</h3>
+            <p>Enter a registered Student ID to generate a single-use link for them to choose a new password.</p>
+            <form method="POST" action="/admin/generate-reset-link" class="panel-form">
+                <input type="text" name="student_id" class="panel-input" placeholder="Student ID" required>
+                <button type="submit" class="btn btn-primary">Generate link</button>
+            </form>
+        </div>
+
+        <div class="panel">
+            <h3>Pre-approve ID</h3>
+            <p>Activate a registered student immediately or whitelist an ID before registration.</p>
+            <form method="POST" action="/admin/preapprove" class="panel-form">
+                <input type="text" name="student_id" class="panel-input" placeholder="Student ID" required>
+                <button type="submit" class="btn btn-success">Activate / whitelist</button>
+            </form>
+        </div>
+
+        <div class="panel">
+            <h3>Telegram bot webhook</h3>
+            <p>Register this deployment URL with Telegram so inline Approve and Reject buttons work.</p>
+            <form method="POST" action="/admin/setup-telegram-webhook" class="panel-form">
+                <button type="submit" class="btn btn-outline">Connect Telegram webhook</button>
+            </form>
+        </div>
+
+        <div class="panel">
+            <h3>Quick password reset (123456)</h3>
+            <p>Fallback action to reset a student password directly to 123456.</p>
+            <form method="POST" action="/admin/reset_password" class="panel-form">
+                <input type="text" name="student_id" class="panel-input" placeholder="Student ID" required>
+                <button type="submit" class="btn btn-warn">Reset to 123456</button>
+            </form>
+        </div>
+    </section>
+
+    <section class="panel" style="margin-bottom:20px;">
+        <h3>AI receipt submissions</h3>
+        <p>Flagged and pending receipts appear first for manual approval or rejection.</p>
+        {{% if submissions %}}
+        <div class="table-wrap">
+            <table>
+                <thead>
+                    <tr>
+                        <th>Receipt</th>
+                        <th>Student ID</th>
+                        <th>Status</th>
+                        <th>Amount</th>
+                        <th>Reference</th>
+                        <th>Confidence</th>
+                        <th>AI reason</th>
+                        <th>Action</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    {{% for sub in submissions %}}
+                    <tr>
+                        <td><img src="{{{{ sub.image_data_url }}}}" class="thumb" onclick="openImg(this.src)" alt="receipt"></td>
+                        <td><strong>{{{{ sub.user.student_id }}}}</strong></td>
+                        <td><span class="badge badge-{{{{ sub.status }}}}">{{{{ sub.status }}}}</span></td>
+                        <td>{{{{ sub.amount_egp|round(2) }}}} / {{{{ sub.expected_amount_egp|round(0)|int }}}}</td>
+                        <td style="font-family:var(--font-mono);font-size:12px;">{{{{ sub.reference_number or '' }}}}</td>
+                        <td>{{{{ sub.ai_confidence }}}}%</td>
+                        <td style="max-width:260px;text-align:right;direction:rtl;font-size:12px;">{{{{ sub.ai_reason or '' }}}}</td>
+                        <td>
+                            {{% if sub.status != 'approved' %}}
+                            <a href="/admin/submission/{{{{ sub.id }}}}/approve" class="btn btn-success" style="margin:2px;">Approve</a>
+                            {{% endif %}}
+                            {{% if sub.status != 'rejected' %}}
+                            <a href="/admin/submission/{{{{ sub.id }}}}/reject" class="btn btn-danger" style="margin:2px;">Reject</a>
+                            {{% endif %}}
+                        </td>
+                    </tr>
+                    {{% endfor %}}
+                </tbody>
+            </table>
+        </div>
+        {{% else %}}
+            <p style="margin-bottom:0;">No AI receipt submissions yet.</p>
+        {{% endif %}}
+    </section>
+
+    <section class="panel">
+        <h3>Legacy pending requests</h3>
+        {{% if requests %}}
+        <div class="table-wrap">
+            <table>
+                <thead><tr><th>Student ID</th><th>Status</th><th>Action</th></tr></thead>
+                <tbody>
+                    {{% for req in requests %}}
+                    <tr>
+                        <td>{{{{ req.user.student_id }}}}</td>
+                        <td>{{{{ req.status }}}}</td>
+                        <td><a href="/approve/{{{{ req.id }}}}" class="btn btn-success">Approve</a></td>
+                    </tr>
+                    {{% endfor %}}
+                </tbody>
+            </table>
+        </div>
+        {{% else %}}
+            <p style="margin-bottom:0;">No pending legacy requests.</p>
+        {{% endif %}}
+    </section>
+</div>
+<div id="imgModal" class="modal" onclick="this.style.display='none'"><img id="modalImg" src="" alt="Full receipt"></div>
+<script>
+function openImg(src) {{
+    document.getElementById('modalImg').src = src;
+    document.getElementById('imgModal').style.display = 'flex';
+}}
+function copyResetLink(btn) {{
+    const inp = document.getElementById('generatedResetUrl');
+    if (!inp) return;
+    navigator.clipboard.writeText(inp.value).then(() => {{
+        const orig = btn.textContent;
+        btn.textContent = 'Copied';
+        setTimeout(() => btn.textContent = orig, 1800);
+    }}).catch(() => {{
+        inp.select();
+        document.execCommand('copy');
+    }});
+}}
+</script>
 </body>
-</html>
-"""
+</html>"""
 # ---------------------------------------------------------
 # 5. MAIN TEMPLATE (ORIGINAL STYLE & CHARTS RESTORED)
 # ---------------------------------------------------------
-html_template = """ 
-<!doctype html>
+html_template = f"""<!doctype html>
 <html lang="ar" dir="rtl">
 <head>
     <meta charset="UTF-8">
-    <title>AFM 27 RESULTS</title>
-    <link rel="icon" type="image/png" href="{{ url_for('static', filename='logoTB.png') }}">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>CliniQ Ranking - AFM 27</title>
+    <link rel="icon" type="image/png" href="{{{{ url_for('static', filename='logoTB.png') }}}}">
+    {cliniq_fonts}
     <style>
-        body {
-            font-family: 'Arial', sans-serif;
-            background-color: #f0f4f8;
+        {cliniq_tokens_css}
+        body {{
+            background-color: var(--bg);
+            color: var(--ink);
             text-align: center;
-            position: relative;
-        }
-        body::before {
-            content: "";
-            background-image: url('https://i.ibb.co/zHRhsP6j');
-            background-size: cover;
-            background-position: center;
-            opacity: 0.1;
-            top: 0;
-            left: 0;
-            bottom: 0;
-            right: 0;
-            position: fixed;
-            z-index: -1;
-        }
-        .container {
-            margin: 60px auto;
-            width: 70%;
-            background-color: rgba(255, 255, 255, 0.9);
-            padding: 20px 30px;
-            border-radius: 10px;
-            box-shadow: 0 0 15px rgba(0,0,0,0.1);
-        }
-        .header {
+            padding: 24px 16px 48px;
+        }}
+        .container {{
+            margin: 0 auto;
+            max-width: 1120px;
+            width: 100%;
+            background-color: var(--surface);
+            border: 1px solid var(--border);
+            padding: 24px 28px 32px;
+            border-radius: 16px;
+            box-shadow: 0 8px 30px rgba(28, 67, 115, 0.05);
+        }}
+        .header {{
             display: flex;
             align-items: center;
             justify-content: space-between;
-            margin-bottom: 30px;
+            flex-wrap: wrap;
+            gap: 16px;
+            padding-bottom: 20px;
+            border-bottom: 1px solid var(--border);
+            margin-bottom: 22px;
             direction: ltr;
-        }
-        .header-content { display: flex; align-items: center; gap: 20px; }
-        .header img {
-            height: 70px;
-            width: auto;
-            opacity: 0.85;
-        }
-        .header-text {
+        }}
+        .header-content {{ display: flex; align-items: center; gap: 16px; }}
+        .header-meta {{
             text-align: left;
-            direction: ltr;
-        }
-        .header-text h1 {
-            font-size: 36px;
-            margin: 0;
-            font-weight: 900;
-            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
-            -webkit-background-clip: text;
-            -webkit-text-fill-color: transparent;
-            background-clip: text;
-            text-shadow: 2px 2px 4px rgba(0,0,0,0.1);
-            letter-spacing: 1px;
-            font-family: 'Arial Black', sans-serif;
-        }
-        .header-text h1 a {
+            font-size: 13px;
+            color: var(--muted-ink);
+        }}
+        .header-meta a {{
+            color: var(--primary-600);
             text-decoration: none;
-            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
-            -webkit-background-clip: text;
-            -webkit-text-fill-color: transparent;
-            background-clip: text;
-        }
-        .header-text p {
-            font-size: 18px;
-            margin: 5px 0 0 0;
-            font-style: italic;
-            font-weight: bold;
-            background: linear-gradient(45deg, #ff6b6b, #4ecdc4);
-            -webkit-background-clip: text;
-            -webkit-text-fill-color: transparent;
-            background-clip: text;
-            text-shadow: 1px 1px 2px rgba(0,0,0,0.1);
-        }
-        .header-text p a {
+            font-weight: 600;
+        }}
+        .header-meta a:hover {{ text-decoration: underline; }}
+        .header-right {{
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            flex-wrap: wrap;
+        }}
+        .id-pill {{
+            font-family: var(--font-mono);
+            font-size: 13px;
+            font-weight: 600;
+            color: var(--primary-800);
+            background-color: var(--primary-50);
+            border: 1px solid var(--primary-200);
+            padding: 7px 12px;
+            border-radius: 8px;
+        }}
+        .logout-btn {{
+            background-color: var(--surface);
+            color: var(--danger);
+            border: 1px solid var(--danger-border);
+            padding: 8px 15px;
+            border-radius: 8px;
             text-decoration: none;
-            font-style: italic;
-            font-weight: bold;
-            background: linear-gradient(45deg, #ff6b6b, #4ecdc4);
-            -webkit-background-clip: text;
-            -webkit-text-fill-color: transparent;
-            background-clip: text;
-        }
-        
-        .logout-btn {
-            background: #f44336; color: white; padding: 10px 20px; border-radius: 20px; text-decoration: none; font-weight: bold; font-size: 14px; box-shadow: 0 4px 10px rgba(0,0,0,0.2); transition:0.3s;
-        }
-        .logout-btn:hover { background: #d32f2f; transform: translateY(-2px); }
+            font-weight: 600;
+            font-size: 13px;
+            transition: background-color 0.15s ease;
+        }}
+        .logout-btn:hover {{ background-color: var(--danger-bg); }}
 
-        /* Navigation Buttons */
-        .nav-buttons {
+        .nav-buttons {{
             display: flex;
             justify-content: center;
-            gap: 20px;
-            margin: 30px 0;
+            gap: 10px;
+            margin: 0 0 26px;
             flex-wrap: wrap;
-        }
-        
-        .nav-btn {
-            padding: 15px 30px;
-            font-size: 18px;
-            font-weight: bold;
-            border: none;
-            border-radius: 25px;
+            direction: ltr;
+        }}
+        .nav-btn {{
+            padding: 10px 18px;
+            font-size: 14px;
+            font-weight: 600;
+            border: 1px solid var(--border);
+            border-radius: 9px;
             cursor: pointer;
-            transition: all 0.3s ease;
+            transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
             text-decoration: none;
-            color: white;
-            box-shadow: 0 4px 15px rgba(0,0,0,0.2);
-        }
-        
-        .nav-btn.search { background: linear-gradient(45deg, #4285f4, #34a853); }
-        .nav-btn.distance { background: linear-gradient(45deg, #ff6b6b, #4ecdc4); }
-        .nav-btn.need { background: linear-gradient(45deg, #9c27b0, #e91e63); }
-        .nav-btn.residency { background: linear-gradient(45deg, #f39c12, #e74c3c); }
-        .nav-btn.admin { background: #333; }
-        .nav-btn.active { background: linear-gradient(45deg, #333, #555); }
-        .nav-btn:hover { transform: translateY(-3px); box-shadow: 0 6px 20px rgba(0,0,0,0.3); }
-        
-        table {
+            color: var(--ink);
+            background-color: var(--surface);
+        }}
+        .nav-btn:hover {{
+            background-color: var(--primary-50);
+            border-color: var(--primary-200);
+            color: var(--primary-700);
+        }}
+        .nav-btn.active {{
+            background-color: var(--primary-600);
+            border-color: var(--primary-600);
+            color: var(--on-primary);
+        }}
+        .nav-btn.admin {{
+            background-color: var(--ink);
+            border-color: var(--ink);
+            color: var(--on-primary);
+        }}
+        .nav-btn.admin:hover {{
+            background-color: var(--primary-800);
+            border-color: var(--primary-800);
+            color: var(--on-primary);
+        }}
+
+        /* Preserved grades table styles */
+        table {{
             border-collapse: collapse;
             margin: auto;
             width: 100%;
             font-size: 18px;
             direction: rtl;
             background-color: #fff;
-        }
-        th, td {
+            font-family: Arial, sans-serif;
+        }}
+        th, td {{
             border: 1px solid #ccc;
             padding: 10px;
             text-align: center;
-        }
-        th { width: 40%; }
-        td { width: 60%; font-weight: bold; }
-        .title {
+        }}
+        th {{ width: 40%; }}
+        td {{ width: 60%; font-weight: bold; }}
+        .title {{
             font-weight: bold;
             font-size: 20px;
             background-color: #b3e5fc;
             color: #000;
-        }
-        .footer { background-color: #a0d080; font-style: italic; }
-        .first-year { background-color: #e0f7fa; }
-        .second-year { background-color: #fff3e0; }
-        .third-year { background-color: #ede7f6; }
-        .fourth-year { background-color: #d0e0ff; }
-        .totals { background-color: #d0f8ce; }
-        .rank { background-color: #ffe0f0; }
-        
-        form { margin: 0 auto; display: flex; flex-direction: column; align-items: center; }
-        label.title {
-            font-size: 36px;
-            font-weight: 800;
-            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
-            -webkit-background-clip: text;
-            -webkit-text-fill-color: transparent;
-            background-clip: text;
-            margin-bottom: 25px;
-            text-shadow: 2px 2px 4px rgba(0,0,0,0.1);
-            letter-spacing: 2px;
-            text-transform: uppercase;
-            font-family: 'Arial Black', sans-serif;
-        }
-        
-        .search-container { position: relative; margin: 20px 0; }
-        input[type="text"], input[type="number"] {
-            font-size: 24px; padding: 15px 25px; width: 400px; border: 2px solid #ddd; border-radius: 25px; transition: all 0.3s ease; outline: none; box-shadow: 0 2px 5px rgba(0,0,0,0.1);
-        }
-        input[type="text"]:focus, input[type="number"]:focus { border-color: #4285f4; box-shadow: 0 0 15px rgba(66, 133, 244, 0.3); transform: scale(1.02); }
-        input[type="submit"] {
-            font-size: 20px; padding: 12px 30px; margin-top: 15px; border-radius: 25px; background: linear-gradient(45deg, #4285f4, #34a853); color: white; border: none; cursor: pointer; transition: all 0.3s ease; box-shadow: 0 4px 15px rgba(66, 133, 244, 0.3);
-        }
-        input[type="submit"]:hover { transform: translateY(-2px); box-shadow: 0 6px 20px rgba(66, 133, 244, 0.4); }
-        
-        p { font-size: 22px; color: red; }
-        
-        .distance-result {
-            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); color: white; padding: 30px; border-radius: 20px; margin: 30px 0; box-shadow: 0 8px 25px rgba(0,0,0,0.3);
-        }
-        .distance-result h2 { font-size: 32px; margin-bottom: 20px; text-shadow: 2px 2px 4px rgba(0,0,0,0.3); }
-        
-        .progress-arrow-container { display: flex; align-items: center; justify-content: center; margin: 30px 0; position: relative; direction: ltr; }
-        .progress-circle { width: 140px; height: 140px; border-radius: 50%; display: flex; flex-direction: column; align-items: center; justify-content: center; color: white; font-weight: bold; text-shadow: 2px 2px 4px rgba(0,0,0,0.5); position: relative; z-index: 2; }
-        .current-circle { background: linear-gradient(135deg, #ff6b6b, #ee5a52); box-shadow: 0 8px 20px rgba(255, 107, 107, 0.4); }
-        .target-circle { background: linear-gradient(135deg, #4ecdc4, #44a08d); box-shadow: 0 8px 20px rgba(78, 205, 196, 0.4); }
-        .circle-label { font-size: 16px; margin-bottom: 5px; opacity: 0.9; }
-        .circle-value { font-size: 26px; font-weight: 900; }
-        .progress-arrow { flex: 0 0 200px; height: 12px; background: linear-gradient(90deg, #ff6b6b, #4ecdc4); margin: 0 25px; border-radius: 6px; position: relative; box-shadow: 0 4px 15px rgba(0,0,0,0.2); }
-        .progress-arrow::after { content: ''; position: absolute; right: -18px; top: 50%; transform: translateY(-50%); width: 0; height: 0; border-left: 22px solid #4ecdc4; border-top: 20px solid transparent; border-bottom: 20px solid transparent; filter: drop-shadow(2px 2px 4px rgba(0,0,0,0.3)); }
-        .progress-difference { position: absolute; top: -50px; left: 50%; transform: translateX(-50%); background: rgba(255,255,255,0.95); color: #333; padding: 12px 20px; border-radius: 25px; font-size: 18px; font-weight: bold; box-shadow: 0 4px 15px rgba(0,0,0,0.2); z-index: 3; white-space: nowrap; min-width: 120px; text-align: center; }
-        .progress-difference.positive { background: linear-gradient(135deg, #4CAF50, #45a049); color: white; }
-        .progress-difference.negative { background: linear-gradient(135deg, #f44336, #e53935); color: white; }
-        .progress-difference.neutral { background: linear-gradient(135deg, #2196F3, #1976D2); color: white; }
-        
-        .motivational-message {
-            background: linear-gradient(45deg, #ff6b6b, #4ecdc4); color: white; padding: 25px; border-radius: 15px; margin: 20px 0; font-size: 28px; font-weight: bold; text-shadow: 1px 1px 2px rgba(0,0,0,0.3); line-height: 1.4;
-        }
-        .motivational-message .highlight-number { font-size: 36px; text-decoration: underline; font-weight: 900; }
-        
-        .chart-title {
-            font-size: 26px; font-weight: bold; color: #2c3e50; margin: 30px 0 20px 0; padding: 15px; background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); color: white; border-radius: 15px; box-shadow: 0 4px 15px rgba(0,0,0,0.2); text-shadow: 1px 1px 2px rgba(0,0,0,0.3);
-        }
-        
-        .percentile-box {
-            background: linear-gradient(45deg, #ff6b6b, #4ecdc4, #45b7d1, #96ceb4); background-size: 400% 400%; animation: gradientShift 3s ease infinite; color: white; font-size: 22px; font-weight: bold; padding: 20px; margin: 20px auto; border-radius: 20px; box-shadow: 0 8px 25px rgba(0,0,0,0.3); text-shadow: 2px 2px 4px rgba(0,0,0,0.5); border: 3px solid white; max-width: 500px; position: relative; overflow: hidden;
-        }
-        .percentile-box::before { content: ''; position: absolute; top: -50%; left: -50%; width: 200%; height: 200%; background: linear-gradient(45deg, transparent, rgba(255,255,255,0.1), transparent); transform: rotate(45deg); animation: shine 2s infinite; }
-        @keyframes gradientShift { 0% { background-position: 0% 50%; } 50% { background-position: 100% 50%; } 100% { background-position: 0% 50%; } }
-        @keyframes shine { 0% { transform: translateX(-100%) translateY(-100%) rotate(45deg); } 100% { transform: translateX(100%) translateY(100%) rotate(45deg); } }
-        
-        .free-palestine {
-            margin-top: 40px; padding: 25px; font-size: 24px; font-weight: bold; color: white; background: linear-gradient(90deg, black 25%, white 25% 50%, green 50% 75%, red 75% 100%); border-radius: 12px; text-shadow: 1px 1px 2px #000;
-        }
-        .dual-input { display: flex; gap: 20px; align-items: center; flex-wrap: wrap; justify-content: center; direction: ltr; }
-        .dual-input input { width: 180px; }
-        .dual-input label { font-size: 18px; font-weight: bold; color: #333; margin-bottom: 5px; display: block; }
+        }}
+        .footer {{ background-color: #a0d080; font-style: italic; }}
+        .first-year {{ background-color: #e0f7fa; }}
+        .second-year {{ background-color: #fff3e0; }}
+        .third-year {{ background-color: #ede7f6; }}
+        .fourth-year {{ background-color: #d0e0ff; }}
+        .totals {{ background-color: #d0f8ce; }}
+        .rank {{ background-color: #ffe0f0; }}
+
+        form.calc-form {{
+            margin: 12px auto 24px;
+            max-width: 440px;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            gap: 14px;
+            direction: ltr;
+            background-color: var(--bg);
+            border: 1px solid var(--border);
+            border-radius: 14px;
+            padding: 24px 22px;
+        }}
+        .calc-heading {{
+            font-family: var(--font-display);
+            font-size: 22px;
+            font-weight: 700;
+            color: var(--ink);
+            margin: 0;
+        }}
+        .dual-input {{ display: flex; gap: 16px; align-items: center; flex-wrap: wrap; justify-content: center; direction: ltr; width: 100%; }}
+        .dual-input label {{ font-size: 13px; font-weight: 600; color: var(--muted-ink); margin-bottom: 6px; display: block; text-align: left; }}
+        .dual-input input {{
+            font-size: 16px;
+            padding: 0 14px;
+            height: 44px;
+            width: 220px;
+            border: 1px solid var(--border);
+            border-radius: 10px;
+            background-color: var(--surface);
+            color: var(--ink);
+            font-family: var(--font-body);
+            transition: border-color 0.15s ease, box-shadow 0.15s ease;
+        }}
+        .dual-input input:focus {{
+            border-color: var(--primary-600);
+            box-shadow: 0 0 0 3px var(--primary-100);
+            outline: none;
+        }}
+        input[type="submit"] {{
+            font-size: 15px;
+            font-weight: 600;
+            padding: 11px 24px;
+            border-radius: 10px;
+            background-color: var(--primary-600);
+            color: var(--on-primary);
+            border: none;
+            cursor: pointer;
+            font-family: var(--font-body);
+            transition: background-color 0.15s ease;
+        }}
+        input[type="submit"]:hover {{ background-color: var(--primary-700); }}
+
+        .distance-result {{
+            background-color: var(--primary-700);
+            color: var(--on-primary);
+            padding: 28px 24px;
+            border-radius: 16px;
+            margin: 24px 0;
+            direction: ltr;
+        }}
+        .distance-result h2 {{
+            font-family: var(--font-display);
+            font-size: 22px;
+            font-weight: 700;
+            margin: 0 0 8px;
+            color: var(--on-primary);
+        }}
+        .distance-result h3 {{
+            font-size: 20px;
+            margin: 0 0 22px;
+            color: var(--amber-mark-on-dark);
+            font-weight: 600;
+        }}
+
+        .progress-arrow-container {{ display: flex; align-items: center; justify-content: center; margin: 28px 0; position: relative; direction: ltr; flex-wrap: wrap; gap: 16px; }}
+        .progress-circle {{ width: 132px; height: 132px; border-radius: 50%; display: flex; flex-direction: column; align-items: center; justify-content: center; color: var(--on-primary); font-weight: 700; border: 2px solid rgba(255,255,255,0.28); }}
+        .current-circle {{ background-color: var(--primary-800); }}
+        .target-circle {{ background-color: var(--success); }}
+        .circle-label {{ font-size: 13px; margin-bottom: 4px; opacity: 0.9; font-weight: 500; }}
+        .circle-value {{ font-size: 24px; font-weight: 800; font-family: var(--font-display); }}
+        .progress-arrow {{ flex: 0 0 180px; height: 6px; background-color: rgba(255,255,255,0.35); margin: 0 12px; border-radius: 4px; position: relative; }}
+        .progress-difference {{ position: absolute; top: -42px; left: 50%; transform: translateX(-50%); background-color: var(--surface); color: var(--ink); padding: 6px 14px; border-radius: 999px; font-size: 13px; font-weight: 700; white-space: nowrap; }}
+        .progress-difference.positive {{ background-color: var(--success); color: var(--on-primary); }}
+        .progress-difference.negative {{ background-color: var(--danger); color: var(--on-primary); }}
+        .progress-difference.neutral {{ background-color: var(--primary-500); color: var(--on-primary); }}
+
+        .motivational-message {{
+            background-color: rgba(255,255,255,0.12);
+            border: 1px solid rgba(255,255,255,0.2);
+            color: var(--on-primary);
+            padding: 18px 20px;
+            border-radius: 12px;
+            margin: 14px 0 0;
+            font-size: 17px;
+            font-weight: 500;
+            line-height: 1.55;
+        }}
+        .motivational-message .highlight-number {{ font-size: 22px; font-weight: 800; text-decoration: underline; }}
+
+        .chart-title {{
+            font-family: var(--font-display);
+            font-size: 19px;
+            font-weight: 700;
+            color: var(--ink);
+            margin: 30px 0 14px 0;
+            padding: 12px 16px;
+            background-color: var(--primary-50);
+            border: 1px solid var(--primary-200);
+            border-radius: 10px;
+            direction: ltr;
+        }}
+        .chart-img {{
+            max-width: 100%;
+            height: auto;
+        }}
+        .percentile-box {{
+            background-color: var(--primary-700);
+            color: var(--on-primary);
+            font-family: var(--font-display);
+            font-size: 18px;
+            font-weight: 700;
+            padding: 14px 20px;
+            margin: 18px auto;
+            border-radius: 10px;
+            max-width: 440px;
+            direction: ltr;
+        }}
+        .missing-msg {{
+            font-size: 16px;
+            font-weight: 600;
+            color: var(--danger);
+            background-color: var(--danger-bg);
+            border: 1px solid var(--danger-border);
+            padding: 14px 18px;
+            border-radius: 10px;
+            direction: ltr;
+        }}
+        @media (max-width: 720px) {{
+            .container {{ padding: 18px 14px; }}
+            table {{ font-size: 14px; }}
+        }}
     </style>
     <script>
-      window.va = window.va || function () { (window.vaq = window.vaq || []).push(arguments); };
-      
-      function toggleTerm2() {
+      window.va = window.va || function () {{ (window.vaq = window.vaq || []).push(arguments); }};
+      function toggleTerm2() {{
           const rows = document.querySelectorAll('.term2-row');
           const arrow = document.getElementById('term2Arrow');
           let willHide = false;
-          rows.forEach(r => {
-              if (r.style.display === 'none') {
+          rows.forEach(r => {{
+              if (r.style.display === 'none') {{
                   r.style.display = '';
                   willHide = false;
-              } else {
+              }} else {{
                   r.style.display = 'none';
                   willHide = true;
-              }
-          });
-          if (arrow) {
+              }}
+          }});
+          if (arrow) {{
               arrow.textContent = willHide ? '▲' : '▼';
-          }
-      }
+          }}
+      }}
     </script>
     <script defer src="/_vercel/insights/script.js"></script>
 </head>
 <body>
     <div class="container">
-        <div class="header">
+        <header class="header">
             <div class="header-content">
-                <img src="https://i.postimg.cc/0rHzBdbx/8.jpg" alt="Logo">
-                <div class="header-text">
-                    <h1><a href="/">AFM 27 Results & Analysis</a></h1>
-                    <p><a href="https://t.me/Abdo_Hamdi6" target="_blank">By : Abdo Hamdy Aly</a></p>
-                    <p style="font-size:14px; margin-top:5px; color:#555;">ID: {{ current_user.student_id }}</p>
+                <a href="/" style="text-decoration:none;">{cliniq_logo_light}</a>
+                <div class="header-meta">
+                    By <a href="https://t.me/Abdo_Hamdi6" target="_blank" rel="noopener noreferrer">Abdo Hamdy Aly</a>
                 </div>
             </div>
-            <a href="/logout" class="logout-btn">🚪 Logout</a>
-        </div>
-
-        <div class="nav-buttons">
-            <a href="/?mode=search" class="nav-btn search {{ 'active' if mode == 'search' or not mode else '' }}">
-                🔍 My Result
-            </a>
-            <a href="/?mode=distance" class="nav-btn distance {{ 'active' if mode == 'distance' else '' }}">
-                📏 How Far I am
-            </a>
-            <a href="/?mode=need" class="nav-btn need {{ 'active' if mode == 'need' else '' }}">
-                🎯 How Much I Need
-            </a>
-            <a href="/residency?year=2024" class="nav-btn residency">
-                🏥 Residency Matching
-            </a>
-            {% if current_user.is_admin %}
-                <a href="/admin" class="nav-btn admin">👮 Admin Panel</a>
-            {% endif %}
-        </div>
-
-        {% if mode == 'need' %}
-        <form method="POST" action="/?mode=need">
-            <label class="title">HOW MUCH I NEED</label><br>
-            <div class="search-container">
-                <div class="dual-input">
-                    <div>
-                        <label>Target Total %</label>
-                        <input type="number" name="target_percentage" step="0.01" min="0" max="100" placeholder="Target %" required>
-                    </div>
-                </div>
-                <br>
-                <input type="submit" value="🧮 Calculate Required">
+            <div class="header-right">
+                <span class="id-pill">ID: {{{{ current_user.student_id }}}}</span>
+                <a href="/logout" class="logout-btn">Sign out</a>
             </div>
+        </header>
+
+        <nav class="nav-buttons" aria-label="Primary navigation">
+            <a href="/?mode=search" class="nav-btn {{{{ 'active' if mode == 'search' or not mode else '' }}}}">My Result</a>
+            <a href="/?mode=distance" class="nav-btn {{{{ 'active' if mode == 'distance' else '' }}}}">How Far I Am</a>
+            <a href="/?mode=need" class="nav-btn {{{{ 'active' if mode == 'need' else '' }}}}">How Much I Need</a>
+            <a href="/residency?year=2026" class="nav-btn">Residency Matching</a>
+            {{% if current_user.is_admin %}}
+                <a href="/admin" class="nav-btn admin">Admin Panel</a>
+            {{% endif %}}
+        </nav>
+
+        {{% if mode == 'need' %}}
+        <form class="calc-form" method="POST" action="/?mode=need">
+            <h2 class="calc-heading">How much I need</h2>
+            <div class="dual-input">
+                <div>
+                    <label for="target_pct">Target total percentage (%)</label>
+                    <input id="target_pct" type="number" name="target_percentage" step="0.01" min="0" max="100" placeholder="e.g. 90" required>
+                </div>
+            </div>
+            <input type="submit" value="Calculate required">
         </form>
 
-        {% if need_result %}
+        {{% if need_result %}}
         <div class="distance-result">
-            <h2>🎯 Required Analysis (Remaining 1 Year - 5th Year)</h2>
-            <h3 style="font-size: 30px; margin: 15px 0; color: #ffeb3b; text-shadow: 2px 2px 4px rgba(0,0,0,0.5);">{{ need_result['student_name'] }}</h3>
-            
+            <h2>Required Analysis (Remaining 1 Year - 5th Year)</h2>
+            <h3>{{{{ need_result['student_name'] }}}}</h3>
+
             <div class="progress-arrow-container">
                 <div class="progress-circle current-circle">
                     <div class="circle-label">Current (4 Yrs)</div>
-                    <div class="circle-value">{{ need_result['current_percentage'] }}%</div>
+                    <div class="circle-value">{{{{ need_result['current_percentage'] }}}}%</div>
                 </div>
-                
+
                 <div class="progress-arrow">
-                    <div class="progress-difference {% if need_result['required_coming_percentage'] > 0 and need_result['required_coming_percentage'] <= 100 %}positive{% elif need_result['required_coming_percentage'] > 100 %}negative{% else %}neutral{% endif %}">
-                        {% if need_result['required_coming_percentage'] > 100 %}
-                            Impossible (>100%)
-                        {% elif need_result['required_coming_percentage'] < 0 %}
-                            Target Achieved!
-                        {% else %}
-                            Need {{ need_result['required_coming_percentage'] }}%
-                        {% endif %}
+                    <div class="progress-difference {{% if need_result['required_coming_percentage'] > 0 and need_result['required_coming_percentage'] <= 100 %}}positive{{% elif need_result['required_coming_percentage'] > 100 %}}negative{{% else %}}neutral{{% endif %}}">
+                        {{% if need_result['required_coming_percentage'] > 100 %}}
+                            Above 100%
+                        {{% elif need_result['required_coming_percentage'] < 0 %}}
+                            Target Achieved
+                        {{% else %}}
+                            Need {{{{ need_result['required_coming_percentage'] }}}}%
+                        {{% endif %}}
                     </div>
                 </div>
-                
+
                 <div class="progress-circle target-circle">
                     <div class="circle-label">Target Total</div>
-                    <div class="circle-value">{{ need_result['target_percentage'] }}%</div>
+                    <div class="circle-value">{{{{ need_result['target_percentage'] }}}}%</div>
                 </div>
             </div>
-            
+
             <div class="motivational-message">
-                To reach <span class="highlight-number">{{ need_result['target_percentage'] }}%</span> Total,<br>
-                You need to score <span class="highlight-number">{{ need_result['required_coming_score'] }}</span> marks 
+                To reach <span class="highlight-number">{{{{ need_result['target_percentage'] }}}}%</span> Total,<br>
+                you need to score <span class="highlight-number">{{{{ need_result['required_coming_score'] }}}}</span> marks
                 out of 1245 in the 5th Year.<br>
-                (Approx <span class="highlight-number">{{ need_result['required_coming_percentage'] }}%</span> of the remaining total)
+                (Approx <span class="highlight-number">{{{{ need_result['required_coming_percentage'] }}}}%</span> of the remaining total)
             </div>
 
-            {% if need_result['required_coming_percentage'] > 100 %}
-                <div class="motivational-message" style="background: linear-gradient(45deg, #e53935, #c62828);">
-                    😔 This target is currently <strong>out of reach</strong> — you'd need more than 100% of remaining marks.<br><br>
-                    Consider setting a more realistic target and keep grinding! 💡
+            {{% if need_result['required_coming_percentage'] > 100 %}}
+                <div class="motivational-message" style="background-color: var(--danger); border-color: transparent;">
+                    This target is currently out of reach (requires more than 100% of remaining marks). Consider setting a lower target.
                 </div>
-            {% elif need_result['required_coming_percentage'] < 0 %}
-                <div class="motivational-message" style="background: linear-gradient(45deg, #4CAF50, #45a049);">
-                    🎉 <strong>Congratulations!</strong> You've already <strong>exceeded</strong> your target percentage!<br><br>
-                    You're ahead of schedule — aim even higher! 🚀🏆
+            {{% elif need_result['required_coming_percentage'] < 0 %}}
+                <div class="motivational-message" style="background-color: var(--success); border-color: transparent;">
+                    Congratulations. You have already exceeded your target percentage.
                 </div>
-            {% elif need_result['required_coming_percentage'] <= 50 %}
-                <div class="motivational-message" style="background: linear-gradient(45deg, #4CAF50, #45a049);">
-                    😊 This is a <strong>very achievable</strong> target! You only need <span class="highlight-number">{{ need_result['required_coming_percentage'] }}%</span> of the remaining marks.<br><br>
-                    Stay consistent and you'll get there easily! 💪✨
+            {{% elif need_result['required_coming_percentage'] <= 50 %}}
+                <div class="motivational-message" style="background-color: var(--success); border-color: transparent;">
+                    Very achievable target. You need <span class="highlight-number">{{{{ need_result['required_coming_percentage'] }}}}%</span> of the remaining marks.
                 </div>
-            {% elif need_result['required_coming_percentage'] <= 75 %}
-                <div class="motivational-message" style="background: linear-gradient(45deg, #ff9800, #e65100);">
-                    🔥 Challenging but <strong>absolutely doable!</strong> You need <span class="highlight-number">{{ need_result['required_coming_percentage'] }}%</span> of the remaining marks.<br><br>
-                    Focus, work hard, and you'll make it! 📚💡
+            {{% elif need_result['required_coming_percentage'] <= 75 %}}
+                <div class="motivational-message" style="background-color: var(--warning); border-color: transparent;">
+                    Challenging but doable. You need <span class="highlight-number">{{{{ need_result['required_coming_percentage'] }}}}%</span> of the remaining marks.
                 </div>
-            {% else %}
-                <div class="motivational-message" style="background: linear-gradient(45deg, #9c27b0, #6a1b9a);">
-                    ⚡ This is a <strong>tough target</strong> — you need <span class="highlight-number">{{ need_result['required_coming_percentage'] }}%</span> of the remaining marks.<br><br>
-                    It's difficult, but not impossible. Give it everything you've got! 🦁🔥
+            {{% else %}}
+                <div class="motivational-message" style="background-color: var(--primary-800); border-color: rgba(255,255,255,0.28);">
+                    Tough target. You need <span class="highlight-number">{{{{ need_result['required_coming_percentage'] }}}}%</span> of the remaining marks. Stay focused and give it everything.
                 </div>
-            {% endif %}
+            {{% endif %}}
         </div>
-        {% endif %}
+        {{% endif %}}
 
-        {% elif mode == 'distance' %}
-        <form method="POST" action="/?mode=distance">
-            <label class="title">HOW FAR I AM</label><br>
-            <div class="search-container">
-                <div class="dual-input">
-                    <div>
-                        <label>Target Rank</label>
-                        <input type="number" name="target_rank" min="1" placeholder="Target rank" required>
-                    </div>
+        {{% elif mode == 'distance' %}}
+        <form class="calc-form" method="POST" action="/?mode=distance">
+            <h2 class="calc-heading">How far I am</h2>
+            <div class="dual-input">
+                <div>
+                    <label for="target_rank">Target rank</label>
+                    <input id="target_rank" type="number" name="target_rank" min="1" placeholder="e.g. 50" required>
                 </div>
-                <br>
-                <input type="submit" value="🎯 Calculate Distance">
             </div>
+            <input type="submit" value="Calculate distance">
         </form>
 
-        {% if distance_result %}
+        {{% if distance_result %}}
         <div class="distance-result">
-            <h2>📊 Distance Analysis</h2>
-            <h3 style="font-size: 30px; margin: 15px 0; color: #ffeb3b; text-shadow: 2px 2px 4px rgba(0,0,0,0.5);">{{ distance_result['student_name'] }}</h3>
-            
+            <h2>Distance Analysis</h2>
+            <h3>{{{{ distance_result['student_name'] }}}}</h3>
+
             <div class="progress-arrow-container">
                 <div class="progress-circle current-circle">
                     <div class="circle-label">Current</div>
-                    <div class="circle-value">#{{ distance_result['current_rank'] }}</div>
+                    <div class="circle-value">#{{{{ distance_result['current_rank'] }}}}</div>
                 </div>
-                
+
                 <div class="progress-arrow">
-                    <div class="progress-difference {% if distance_result['points_needed'] > 0 %}positive{% elif distance_result['points_needed'] == 0 %}neutral{% else %}negative{% endif %}">
-                        {% if distance_result['points_needed'] > 0 %}
-                            {{ distance_result['points_needed'] }} Marks Behind
-                        {% elif distance_result['points_needed'] == 0 %}
-                            At Target!
-                        {% else %}
-                            {{ distance_result['points_needed']|abs }} Marks Ahead
-                        {% endif %}
+                    <div class="progress-difference {{% if distance_result['points_needed'] > 0 %}}positive{{% elif distance_result['points_needed'] == 0 %}}neutral{{% else %}}negative{{% endif %}}">
+                        {{% if distance_result['points_needed'] > 0 %}}
+                            {{{{ distance_result['points_needed'] }}}} Marks Behind
+                        {{% elif distance_result['points_needed'] == 0 %}}
+                            At Target
+                        {{% else %}}
+                            {{{{ distance_result['points_needed']|abs }}}} Marks Ahead
+                        {{% endif %}}
                     </div>
                 </div>
-                
+
                 <div class="progress-circle target-circle">
                     <div class="circle-label">Target</div>
-                    <div class="circle-value">#{{ distance_result['target_rank'] }}</div>
+                    <div class="circle-value">#{{{{ distance_result['target_rank'] }}}}</div>
                 </div>
             </div>
-            
-            {% if distance_result['points_needed'] > 0 %}
-                <div class="motivational-message">
-                    📏 The difference between your current rank (#{{ distance_result['current_rank'] }}) and rank #{{ distance_result['target_rank'] }} is <span class="highlight-number">{{ distance_result['points_needed'] }}</span> marks.
-                    <br><br>Keep pushing forward! 💪
-                </div>
-            {% elif distance_result['points_needed'] == 0 %}
-                <div class="motivational-message" style="background: linear-gradient(45deg, #4CAF50, #45a049);">
-                    🎉 Congratulations! You're exactly at rank #{{ distance_result['target_rank'] }}! 
-                    <br><br>Perfect achievement! 🏆
-                </div>
-            {% else %}
-                <div class="motivational-message" style="background: linear-gradient(45deg, #4CAF50, #45a049);">
-                    🌟 You're ahead of your target! The difference between rank #{{ distance_result['target_rank'] }} and your current rank (#{{ distance_result['current_rank'] }}) is <span class="highlight-number">{{ distance_result['points_needed']|abs }}</span> marks.
-                    <br><br>You're doing great! Keep it up! 🔥
-                </div>
-            {% endif %}
-        </div>
-        {% endif %}
 
-        {% else %}
-        {% if result %}
+            {{% if distance_result['points_needed'] > 0 %}}
+                <div class="motivational-message">
+                    The difference between your current rank (#{{{{ distance_result['current_rank'] }}}}) and rank #{{{{ distance_result['target_rank'] }}}} is <span class="highlight-number">{{{{ distance_result['points_needed'] }}}}</span> marks.
+                </div>
+            {{% elif distance_result['points_needed'] == 0 %}}
+                <div class="motivational-message" style="background-color: var(--success); border-color: transparent;">
+                    You are exactly at rank #{{{{ distance_result['target_rank'] }}}}.
+                </div>
+            {{% else %}}
+                <div class="motivational-message" style="background-color: var(--success); border-color: transparent;">
+                    You are ahead of your target by <span class="highlight-number">{{{{ distance_result['points_needed']|abs }}}}</span> marks.
+                </div>
+            {{% endif %}}
+        </div>
+        {{% endif %}}
+
+        {{% else %}}
+        {{% if result %}}
         <table>
-            <tr><td colspan="2" class="title">👨‍🎓 Student: {{ result['NAME'] }}</td></tr>
-            <tr><th class="title">🔢 MARK</th><th class="title">📚 SUBJECT</th></tr>
-            {% for key, value in result.items() %}
-                {% if key != 'ID' and key != 'NAME' %}
-                    {% set key_upper = key.upper().strip() %}
-                    {% if key_upper in ['FIRST YEAR', 'LONG FIRST YEAR', 'RESEARCH STEP I', 'COMMUNICATION STEP I', 'PROFESSIONALISM STEP I'] %}
-                        {% set css_class = 'first-year' %}
-                    {% elif key_upper in ['SECOND YEAR', 'LONG SECOND YEAR', 'RESEARCH STEP II', 'COMMUNICATION STEP II', 'PROFESSIONALISM STEP II'] %}
-                        {% set css_class = 'second-year' %}
-                    {% elif key_upper in ['THIRD YEAR', 'LONG THIRD YEAR', 'RESEARCH STEP III', 'COMMUNICATION STEP III', 'PROFESSIONALISM STEP III'] %}
-                        {% set css_class = 'third-year' %}
-                    {% elif key_upper in ['FOURTH YEAR', 'FOURTH YEAR TERM 2', 'LONG FOURTH YEAR', 'RESEARCH STEP IV', 'COMMUNICATION STEP IV', 'PROFESSIONALISM STEP IV', 'RESEARCH STEP IIII', 'COMMUNICATION STEP IIII', 'PROFESSIONALISM STEP IIII'] %}
-                        {% set css_class = 'fourth-year' %}
-                    {% elif key_upper in ['TOTAL', 'TOTAL RANK', '%', 'PERCENTAGE'] %}
-                        {% set css_class = 'totals' %}
-                    {% elif 'RANK' in key_upper %}
-                        {% set css_class = 'rank' %}
-                    {% else %}
-                        {% set css_class = '' %}
-                    {% endif %}
-                    {% if key_upper == 'FOURTH YEAR' %}
-                        <tr class="{{ css_class }}" style="cursor: pointer; user-select: none;" onclick="toggleTerm2()" title="Click to collapse/expand Term 2">
+            <tr><td colspan="2" class="title">Student: {{{{ result['NAME'] }}}}</td></tr>
+            <tr><th class="title">MARK</th><th class="title">SUBJECT</th></tr>
+            {{% for key, value in result.items() %}}
+                {{% if key != 'ID' and key != 'NAME' %}}
+                    {{% set key_upper = key.upper().strip() %}}
+                    {{% if key_upper in ['FIRST YEAR', 'LONG FIRST YEAR', 'RESEARCH STEP I', 'COMMUNICATION STEP I', 'PROFESSIONALISM STEP I'] %}}
+                        {{% set css_class = 'first-year' %}}
+                    {{% elif key_upper in ['SECOND YEAR', 'LONG SECOND YEAR', 'RESEARCH STEP II', 'COMMUNICATION STEP II', 'PROFESSIONALISM STEP II'] %}}
+                        {{% set css_class = 'second-year' %}}
+                    {{% elif key_upper in ['THIRD YEAR', 'LONG THIRD YEAR', 'RESEARCH STEP III', 'COMMUNICATION STEP III', 'PROFESSIONALISM STEP III'] %}}
+                        {{% set css_class = 'third-year' %}}
+                    {{% elif key_upper in ['FOURTH YEAR', 'FOURTH YEAR TERM 2', 'LONG FOURTH YEAR', 'RESEARCH STEP IV', 'COMMUNICATION STEP IV', 'PROFESSIONALISM STEP IV', 'RESEARCH STEP IIII', 'COMMUNICATION STEP IIII', 'PROFESSIONALISM STEP IIII'] %}}
+                        {{% set css_class = 'fourth-year' %}}
+                    {{% elif key_upper in ['TOTAL', 'TOTAL RANK', '%', 'PERCENTAGE'] %}}
+                        {{% set css_class = 'totals' %}}
+                    {{% elif 'RANK' in key_upper %}}
+                        {{% set css_class = 'rank' %}}
+                    {{% else %}}
+                        {{% set css_class = '' %}}
+                    {{% endif %}}
+                    {{% if key_upper == 'FOURTH YEAR' %}}
+                        <tr class="{{{{ css_class }}}}" style="cursor: pointer; user-select: none;" onclick="toggleTerm2()" title="Click to collapse/expand Term 2">
                             <td>
-                                {{ value }}
+                                {{{{ value }}}}
                                 <span id="term2Arrow" style="margin-right: 8px; font-size: 13px; font-weight: bold; color: #333;">▼</span>
                             </td>
                             <td>
-                                {{ key }}
+                                {{{{ key }}}}
                                 <span style="font-size: 11px; color: #555; font-weight: normal; margin-right: 5px;">(Click to collapse/expand Term 2)</span>
                             </td>
                         </tr>
-                    {% elif key_upper in ['FOURTH YEAR TERM 2', 'FOURTH YEAR TERM 2 RANK'] %}
-                        <tr class="{{ css_class }} term2-row" style="background-color: #eaf1fb;">
-                            <td style="padding-right: 20px;">{{ value }}</td>
-                            <td style="padding-right: 20px;">&#8627; {{ key }}</td>
+                    {{% elif key_upper in ['FOURTH YEAR TERM 2', 'FOURTH YEAR TERM 2 RANK'] %}}
+                        <tr class="{{{{ css_class }}}} term2-row" style="background-color: #eaf1fb;">
+                            <td style="padding-right: 20px;">{{{{ value }}}}</td>
+                            <td style="padding-right: 20px;">&#8627; {{{{ key }}}}</td>
                         </tr>
-                    {% else %}
-                        <tr class="{{ css_class }}"><td>{{ value }}</td><td>{{ key }}</td></tr>
-                    {% endif %}
-                {% endif %}
-            {% endfor %}
-            <tr class="footer"><td colspan="2">💻 Designed and Coded By : Abdo Hamdy Aly</td></tr>
+                    {{% else %}}
+                        <tr class="{{{{ css_class }}}}"><td>{{{{ value }}}}</td><td>{{{{ key }}}}</td></tr>
+                    {{% endif %}}
+                {{% endif %}}
+            {{% endfor %}}
+            <tr class="footer"><td colspan="2">Designed and Coded by Abdo Hamdy Aly</td></tr>
             <tr>
-                <td colspan="2" style="text-align: center; font-size: 18px; padding: 15px;">
-                    <a href="https://t.me/Abdo_Hamdi6" target="_blank" style="text-decoration: none; color: black;">
-                        <img src="https://upload.wikimedia.org/wikipedia/commons/8/82/Telegram_logo.svg" alt="Telegram" style="width: 24px; vertical-align: middle; margin-left: 8px;">
-                        📱 @Abdo_Hamdi6
+                <td colspan="2" style="text-align: center; font-size: 16px; padding: 14px;">
+                    <a href="https://t.me/Abdo_Hamdi6" target="_blank" rel="noopener noreferrer" style="text-decoration: none; color: #1d2530;">
+                        Telegram: @Abdo_Hamdi6
                     </a>
                 </td>
             </tr>
         </table>
 
-        {% if plot_url %}
-            <div class="chart-title">📈 Student Score Distribution</div>
-            <img src="data:image/png;base64,{{ plot_url }}">
-            {% if percentile %}
+        {{% if plot_url %}}
+            <div class="chart-title">Student Score Distribution</div>
+            <img class="chart-img" src="data:image/png;base64,{{{{ plot_url }}}}" alt="Student score distribution chart">
+            {{% if percentile %}}
                 <div class="percentile-box">
-                    🎯 YOU ARE IN THE {{ percentile }}th PERCENTILE! 🏆
+                    You are in the {{{{ percentile }}}}th percentile
                 </div>
-            {% endif %}
-        {% endif %}
+            {{% endif %}}
+        {{% endif %}}
 
-        {% if rank_progress_url %}
-            <div class="chart-title">📊 Cumulative Rank Progress</div>
-            <img src="data:image/png;base64,{{ rank_progress_url }}">
-        {% endif %}
+        {{% if rank_progress_url %}}
+            <div class="chart-title">Cumulative Rank Progress</div>
+            <img class="chart-img" src="data:image/png;base64,{{{{ rank_progress_url }}}}" alt="Cumulative rank progress chart">
+        {{% endif %}}
 
-        {% else %}
-            <p>❌ Student data not found. Please contact admin.</p>
-        {% endif %}
-        {% endif %}
-
-           
+        {{% else %}}
+            <p class="missing-msg">Student data not found. Please contact admin.</p>
+        {{% endif %}}
+        {{% endif %}}
+    </div>
 </body>
-</html>
-"""
+</html>"""
 
-residency_template = """
-<!doctype html>
+residency_template = f"""<!doctype html>
 <html lang="ar" dir="rtl">
 <head>
     <meta charset="UTF-8">
-    <title>Residency Matching Results</title>
-    <link rel="icon" type="image/png" href="{{ url_for('static', filename='logoTB.png') }}">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Residency Matching - CliniQ Ranking</title>
+    <link rel="icon" type="image/png" href="{{{{ url_for('static', filename='logoTB.png') }}}}">
+    {cliniq_fonts}
     <style>
-        body { font-family: 'Arial', sans-serif; background-color: #f0f4f8; text-align: center; position: relative; }
-        body::before { content: ""; background-image: url('https://i.ibb.co/zHRhsP6j'); background-size: cover; background-position: center; opacity: 0.1; top: 0; left: 0; bottom: 0; right: 0; position: fixed; z-index: -1; }
-        .container { margin: 40px auto; width: 92%; max-width: 1400px; background-color: rgba(255, 255, 255, 0.95); padding: 25px 35px; border-radius: 16px; box-shadow: 0 10px 30px rgba(0,0,0,0.08); }
-        .nav-buttons { display: flex; justify-content: center; gap: 15px; margin: 25px 0; flex-wrap: wrap; }
-        .nav-btn { padding: 12px 26px; font-size: 16px; font-weight: bold; border: none; border-radius: 25px; cursor: pointer; text-decoration: none; color: white; box-shadow: 0 4px 15px rgba(0,0,0,0.15); transition: transform 0.2s, box-shadow 0.2s; }
-        .nav-btn:hover { transform: translateY(-2px); box-shadow: 0 6px 20px rgba(0,0,0,0.2); }
-        .nav-btn.home { background: linear-gradient(45deg, #667eea, #764ba2); }
-        .nav-btn.year-2024 { background: linear-gradient(45deg, #ff6b6b, #ee5a52); }
-        .nav-btn.year-2025 { background: linear-gradient(45deg, #4ecdc4, #44a08d); }
-        .nav-btn.year-2026 { background: linear-gradient(45deg, #8e2de2, #4a00e0); }
-        .nav-btn.active { background: linear-gradient(45deg, #2d3748, #1a202c); box-shadow: inset 0 2px 4px rgba(0,0,0,0.3); }
-        
-        .stats-container { display: flex; justify-content: center; gap: 20px; margin: 25px 0 15px 0; flex-wrap: wrap; }
-        .stat-box { background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); color: white; padding: 15px 30px; border-radius: 14px; box-shadow: 0 4px 15px rgba(0,0,0,0.12); min-width: 130px; }
-        .stat-number { font-size: 32px; font-weight: 800; margin: 6px 0; }
-        .stat-label { font-size: 15px; font-weight: 600; opacity: 0.95; }
-        
-        .legend-container { display: flex; justify-content: center; gap: 25px; margin: 15px 0 25px 0; flex-wrap: wrap; font-size: 14px; font-weight: 600; }
-        .legend-item { display: inline-flex; align-items: center; gap: 8px; color: #4a5568; }
-        .legend-dot { width: 16px; height: 16px; border-radius: 4px; display: inline-block; border: 1px solid rgba(0,0,0,0.15); }
-        
-        .search-box { margin: 20px auto; padding: 10px; max-width: 450px; }
-        .search-box input { font-size: 16px; padding: 12px 24px; width: 100%; border: 2px solid #e2e8f0; border-radius: 30px; outline: none; transition: border-color 0.2s; box-shadow: 0 2px 8px rgba(0,0,0,0.04); }
-        .search-box input:focus { border-color: #667eea; }
-        
-        .table-container { overflow-x: auto; margin: 20px 0; border-radius: 12px; box-shadow: 0 4px 20px rgba(0,0,0,0.06); }
-        table { border-collapse: collapse; margin: 0 auto; width: 100%; font-size: 15px; direction: rtl; background-color: #fff; }
-        th { background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); color: white; padding: 14px 12px; font-weight: 700; border: 1px solid rgba(0,0,0,0.08); }
-        td { padding: 12px 10px; border: 1px solid #e0e0e0; }
-        .rank-col { font-weight: bold; width: 75px; text-align: center; }
-        
-        /* Row Colors matching requested scheme */
-        .row-boast { background-color: #c8e6c9 !important; font-weight: 600; color: #1b5e20; }
-        .row-no-boast { background-color: #ffecb3 !important; color: #424242; }
-        .row-waiting, .row-not-taken { background-color: #ffcdd2 !important; color: #b71c1c; }
-        tbody tr:hover { filter: brightness(0.96); transition: filter 0.15s ease; }
+        {cliniq_tokens_css}
+        body {{ background-color: var(--bg); color: var(--ink); text-align: center; padding: 24px 16px 48px; }}
+        .container {{ margin: 0 auto; width: 100%; max-width: 1400px; background-color: var(--surface); border: 1px solid var(--border); padding: 24px 28px; border-radius: 16px; box-shadow: 0 8px 30px rgba(28, 67, 115, 0.05); }}
+        .res-header {{ display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px; padding-bottom: 18px; border-bottom: 1px solid var(--border); margin-bottom: 20px; direction: ltr; }}
+        .res-title {{ font-family: var(--font-display); font-size: 24px; font-weight: 700; color: var(--ink); margin: 0 0 18px; direction: ltr; }}
+        .nav-buttons {{ display: flex; justify-content: center; gap: 10px; margin: 18px 0 24px; flex-wrap: wrap; direction: ltr; }}
+        .nav-btn {{ padding: 10px 18px; font-size: 14px; font-weight: 600; border: 1px solid var(--border); border-radius: 9px; cursor: pointer; text-decoration: none; color: var(--ink); background-color: var(--surface); transition: background-color 0.15s ease, border-color 0.15s ease; }}
+        .nav-btn:hover {{ background-color: var(--primary-50); border-color: var(--primary-200); color: var(--primary-700); }}
+        .nav-btn.active {{ background-color: var(--primary-600); border-color: var(--primary-600); color: var(--on-primary); }}
+        .nav-btn.export {{ background-color: var(--success); border-color: var(--success); color: var(--on-primary); }}
+        .nav-btn.export:hover {{ opacity: 0.92; background-color: var(--success); color: var(--on-primary); }}
+
+        .stats-container {{ display: flex; justify-content: center; gap: 14px; margin: 20px 0 16px; flex-wrap: wrap; direction: ltr; }}
+        .stat-box {{ background-color: var(--primary-50); border: 1px solid var(--primary-200); color: var(--primary-800); padding: 14px 26px; border-radius: 12px; min-width: 130px; }}
+        .stat-box.post {{ background-color: var(--success-bg); border-color: var(--success-border); color: var(--success); }}
+        .stat-box.nopost {{ background-color: var(--warning-bg); border-color: var(--warning-border); color: var(--warning); }}
+        .stat-box.waiting {{ background-color: var(--danger-bg); border-color: var(--danger-border); color: var(--danger); }}
+        .stat-box.notselected {{ background-color: var(--surface-muted); border-color: var(--border); color: var(--muted-ink); }}
+        .stat-number {{ font-family: var(--font-display); font-size: 28px; font-weight: 700; margin: 4px 0 0; }}
+        .stat-label {{ font-size: 13px; font-weight: 600; }}
+
+        .legend-container {{ display: flex; justify-content: center; gap: 22px; margin: 14px 0 20px; flex-wrap: wrap; font-size: 14px; font-weight: 500; color: var(--muted-ink); }}
+        .legend-item {{ display: inline-flex; align-items: center; gap: 8px; }}
+        .legend-dot {{ width: 15px; height: 15px; border-radius: 4px; display: inline-block; border: 1px solid rgba(0,0,0,0.15); }}
+
+        .search-box {{ margin: 16px auto 20px; max-width: 420px; direction: ltr; }}
+        .search-box input {{ font-family: var(--font-body); font-size: 15px; padding: 11px 18px; width: 100%; border: 1px solid var(--border); border-radius: 10px; background-color: var(--surface); color: var(--ink); transition: border-color 0.15s ease, box-shadow 0.15s ease; }}
+        .search-box input:focus {{ border-color: var(--primary-600); box-shadow: 0 0 0 3px var(--primary-100); outline: none; }}
+
+        /* Preserved residency table styles */
+        .table-container {{ overflow-x: auto; margin: 16px 0; border-radius: 12px; border: 1px solid #e0e0e0; }}
+        table {{ border-collapse: collapse; margin: 0 auto; width: 100%; font-size: 15px; direction: rtl; background-color: #fff; font-family: Arial, sans-serif; }}
+        th {{ background-color: #1c4e88; color: white; padding: 14px 12px; font-weight: 700; border: 1px solid rgba(0,0,0,0.08); }}
+        td {{ padding: 12px 10px; border: 1px solid #e0e0e0; }}
+        .rank-col {{ font-weight: bold; width: 75px; text-align: center; }}
+        .row-boast {{ background-color: #c8e6c9 !important; font-weight: 600; color: #1b5e20; }}
+        .row-no-boast {{ background-color: #ffecb3 !important; color: #424242; }}
+        .row-waiting, .row-not-taken {{ background-color: #ffcdd2 !important; color: #b71c1c; }}
+        tbody tr:hover {{ filter: brightness(0.96); transition: filter 0.15s ease; }}
     </style>
     <script>
-        function filterTable() {
+        function filterTable() {{
             const input = document.getElementById('searchInput');
             const filter = input.value.toUpperCase();
             const table = document.getElementById('residencyTable');
             const tr = table.getElementsByTagName('tr');
-            for (let i = 1; i < tr.length; i++) {
+            for (let i = 1; i < tr.length; i++) {{
                 let found = false;
                 const td = tr[i].getElementsByTagName('td');
-                for (let j = 0; j < td.length; j++) {
-                    if (td[j] && (td[j].textContent || td[j].innerText).toUpperCase().indexOf(filter) > -1) {
+                for (let j = 0; j < td.length; j++) {{
+                    if (td[j] && (td[j].textContent || td[j].innerText).toUpperCase().indexOf(filter) > -1) {{
                         found = true; break;
-                    }
-                }
+                    }}
+                }}
                 tr[i].style.display = found ? '' : 'none';
-            }
-        }
+            }}
+        }}
     </script>
 </head>
 <body>
     <div class="container">
-        <h1>🏥 Residency Matching {{ year }}</h1>
+        <header class="res-header">
+            <a href="/" style="text-decoration:none;">{cliniq_logo_light}</a>
+            <a href="/" class="nav-btn">Back to My Result</a>
+        </header>
+
+        <h1 class="res-title">Residency Matching {{{{ year }}}}</h1>
         <div class="nav-buttons">
-            <a href="/" class="nav-btn home">🏠 Home</a>
-            <a href="/residency?year=2024" class="nav-btn year-2024 {{ 'active' if year == '2024' else '' }}">2024</a>
-            <a href="/residency?year=2025" class="nav-btn year-2025 {{ 'active' if year == '2025' else '' }}">2025</a>
-            <a href="/residency?year=2026" class="nav-btn year-2026 {{ 'active' if year == '2026' else '' }}">2026</a>
-            <a href="/residency/download?year={{ year }}" class="nav-btn" style="background: linear-gradient(45deg, #11998e, #38ef7d);">📥 Download CSV ({{ year }})</a>
+            <a href="/residency?year=2024" class="nav-btn {{{{ 'active' if year == '2024' else '' }}}}">2024</a>
+            <a href="/residency?year=2025" class="nav-btn {{{{ 'active' if year == '2025' else '' }}}}">2025</a>
+            <a href="/residency?year=2026" class="nav-btn {{{{ 'active' if year == '2026' else '' }}}}">2026</a>
+            <a href="/residency/download?year={{{{ year }}}}" class="nav-btn export">Download CSV ({{{{ year }}}})</a>
         </div>
-        
-        {% if df_empty %}
-            <p style="color:red; font-size:22px;">⚠️ No data available</p>
-        {% else %}
+
+        {{% if df_empty %}}
+            <p style="color:var(--danger); font-size:18px; font-weight:600;">No data available</p>
+        {{% else %}}
             <div class="stats-container">
-                <div class="stat-box"><div class="stat-label">Total</div><div class="stat-number">{{ results|length }}</div></div>
-                <div class="stat-box" style="background: linear-gradient(135deg, #43a047 0%, #2e7d32 100%);"><div class="stat-label">With Post</div><div class="stat-number">{{ boast_count }}</div></div>
-                <div class="stat-box" style="background: linear-gradient(135deg, #ffb300 0%, #fb8c00 100%);"><div class="stat-label">Without Post</div><div class="stat-number">{{ no_boast_count }}</div></div>
-                {% if waiting_count > 0 %}
-                <div class="stat-box" style="background: linear-gradient(135deg, #e53935 0%, #c62828 100%);"><div class="stat-label">Waiting</div><div class="stat-number">{{ waiting_count }}</div></div>
-                {% endif %}
-                {% if not_taken_count > 0 %}
-                <div class="stat-box" style="background: linear-gradient(135deg, #78909c 0%, #455a64 100%);"><div class="stat-label">Not Selected</div><div class="stat-number">{{ not_taken_count }}</div></div>
-                {% endif %}
+                <div class="stat-box"><div class="stat-label">Total</div><div class="stat-number">{{{{ results|length }}}}</div></div>
+                <div class="stat-box post"><div class="stat-label">With Post</div><div class="stat-number">{{{{ boast_count }}}}</div></div>
+                <div class="stat-box nopost"><div class="stat-label">Without Post</div><div class="stat-number">{{{{ no_boast_count }}}}</div></div>
+                {{% if waiting_count > 0 %}}
+                <div class="stat-box waiting"><div class="stat-label">Waiting</div><div class="stat-number">{{{{ waiting_count }}}}</div></div>
+                {{% endif %}}
+                {{% if not_taken_count > 0 %}}
+                <div class="stat-box notselected"><div class="stat-label">Not Selected</div><div class="stat-number">{{{{ not_taken_count }}}}</div></div>
+                {{% endif %}}
             </div>
-            
+
             <div class="legend-container">
                 <span class="legend-item"><span class="legend-dot" style="background-color: #c8e6c9;"></span> بوست (With Post)</span>
                 <span class="legend-item"><span class="legend-dot" style="background-color: #ffecb3;"></span> بدون بوست (Without Post)</span>
                 <span class="legend-item"><span class="legend-dot" style="background-color: #ffcdd2;"></span> ويتنج / لم يختر (Waiting / Not Selected)</span>
             </div>
 
-            <div class="search-box"><input type="text" id="searchInput" onkeyup="filterTable()" placeholder="🔍 Search..."></div>
+            <div class="search-box"><input type="text" id="searchInput" onkeyup="filterTable()" placeholder="Search specialty, hospital, or rank..."></div>
             <div class="table-container">
                 <table id="residencyTable">
                     <thead>
                         <tr>
-                            {% for col in columns %}
-                            <th>{{ col }}</th>
-                            {% endfor %}
+                            {{% for col in columns %}}
+                            <th>{{{{ col }}}}</th>
+                            {{% endfor %}}
                         </tr>
                     </thead>
                     <tbody>
-                        {% for row in results %}
-                        <tr class="{{ row.get('_row_class', '') }}">
-                            {% for col in columns %}
-                            {% set cell_val = row.get(col, '') %}
-                            {% if cell_val in ['nan', 'NaN', 'None', '-'] %}{% set cell_val = '' %}{% endif %}
-                            <td class="{% if col == 'RANK' %}rank-col{% endif %}">{{ cell_val }}</td>
-                            {% endfor %}
+                        {{% for row in results %}}
+                        <tr class="{{{{ row.get('_row_class', '') }}}}">
+                            {{% for col in columns %}}
+                            {{% set cell_val = row.get(col, '') %}}
+                            {{% if cell_val in ['nan', 'NaN', 'None', '-'] %}}{{% set cell_val = '' %}}{{% endif %}}
+                            <td class="{{{{ 'rank-col' if col == 'RANK' else '' }}}}">{{{{ cell_val }}}}</td>
+                            {{% endfor %}}
                         </tr>
-                        {% endfor %}
+                        {{% endfor %}}
                     </tbody>
                 </table>
             </div>
-        {% endif %}
+        {{% endif %}}
     </div>
 </body>
-</html>
-"""
+</html>"""
 
 # ---------------------------------------------------------
 # 6. ROUTES
@@ -1233,22 +3088,136 @@ def logout():
     logout_user()
     return redirect(url_for('login'))
 
-@app.route('/payment', methods=['GET', 'POST'])
+@app.route('/payment', methods=['GET'])
 @login_required
 def payment():
     if current_user.has_paid or current_user.is_admin:
         return redirect(url_for('main'))
-    
-    if request.method == 'POST':
-        if Payment.query.filter_by(user_id=current_user.id, status='Pending').first():
-            flash('Request already sent.', 'error')
-        else:
-            new_req = Payment(user_id=current_user.id)
-            db.session.add(new_req)
-            db.session.commit()
-            flash('Request Sent! Please contact admin on Telegram.', 'success')
-            
-    return render_template_string(payment_html)
+
+    latest_sub = (
+        PaymentSubmission.query
+        .filter_by(user_id=current_user.id)
+        .order_by(PaymentSubmission.created_at.desc())
+        .first()
+    )
+    return render_template_string(
+        payment_html,
+        price_egp=PAYMENT_PRICE_EGP,
+        instapay_link=INSTAPAY_LINK,
+        vfcash_link=VFCASH_LINK,
+        vfcash_number=VFCASH_NUMBER,
+        latest_submission=latest_sub,
+    )
+
+@app.route('/payment/verify', methods=['POST'])
+@login_required
+def verify_payment():
+    if current_user.has_paid or current_user.is_admin:
+        return jsonify({
+            'status': 'approved',
+            'unlocked': True,
+            'amountEgp': PAYMENT_PRICE_EGP,
+            'referenceNumber': None,
+            'message': 'حسابك مفعّل بالفعل!',
+        })
+
+    if not _enforce_upload_rate_limit(current_user.id):
+        return jsonify({
+            'status': 'rejected',
+            'unlocked': False,
+            'message': 'لقد وصلت للحد الأقصى لمحاولات رفع الإيصالات في الساعة (6 محاولات). حاول بعد قليل.',
+        }), 429
+
+    payload = request.get_json(silent=True) or {}
+    image_data_url = payload.get('imageDataUrl', '')
+    try:
+        mime_type, buf, b64 = _parse_data_url(image_data_url)
+    except ValueError as err:
+        return jsonify({'status': 'rejected', 'unlocked': False, 'message': str(err)}), 400
+
+    image_sha256 = hashlib.sha256(buf).hexdigest()
+    dup_by_hash = PaymentSubmission.query.filter_by(image_sha256=image_sha256).first()
+    if dup_by_hash:
+        if dup_by_hash.user_id == current_user.id and dup_by_hash.status in ('pending_review', 'flagged'):
+            return jsonify({
+                'status': dup_by_hash.status,
+                'unlocked': False,
+                'amountEgp': dup_by_hash.amount_egp,
+                'referenceNumber': dup_by_hash.reference_number,
+                'message': 'تم استلام هذا الإيصال بالفعل وهو قيد المراجعة اليدوية لتفعيل حسابك.',
+            })
+        return jsonify({
+            'status': 'rejected',
+            'unlocked': False,
+            'message': 'صورة هذا الإيصال تم استخدامها مسبقاً ولا يمكن استخدامها أكثر من مرة.',
+        }), 409
+
+    extracted, evaluation = verify_instapay_receipt_image(b64, mime_type, expected_amount_egp=PAYMENT_PRICE_EGP)
+
+    ref_num = evaluation['reference_number']
+    if ref_num:
+        dup_ref = PaymentSubmission.query.filter_by(reference_number=ref_num).first()
+        if dup_ref:
+            return jsonify({
+                'status': 'rejected',
+                'unlocked': False,
+                'message': f'الرقم المرجعي ({ref_num}) مستخدم بالفعل في طلب سابق.',
+            }), 409
+    elif (
+        evaluation['decision'] == 'approved'
+        and extracted.get('senderInfo', '').strip()
+        and extracted.get('transferDateRaw', '').strip()
+    ):
+        dup_sender = PaymentSubmission.query.filter_by(
+            status='approved',
+            sender_info=extracted['senderInfo'].strip()[:240],
+            transfer_date=extracted['transferDateRaw'].strip()[:120],
+            amount_egp=evaluation['amount_egp'],
+        ).first()
+        if dup_sender:
+            evaluation['decision'] = 'pending_review'
+            evaluation['reason'] = 'إيصال محتمل التكرار بنفس المرسل والتاريخ والمبلغ — للمراجعة.'
+
+    final_status = evaluation['decision']
+    sub = PaymentSubmission(
+        user_id=current_user.id,
+        amount_egp=evaluation['amount_egp'],
+        expected_amount_egp=PAYMENT_PRICE_EGP,
+        reference_number=ref_num,
+        image_sha256=image_sha256,
+        image_data_url=image_data_url.strip(),
+        sender_info=(extracted.get('senderInfo') or '').strip()[:240] or None,
+        receiver_matched=bool(evaluation['receiver_matched']),
+        transfer_date=(extracted.get('transferDateRaw') or '').strip()[:120] or None,
+        status=final_status,
+        ai_confidence=int(evaluation['confidence']),
+        ai_reason=(evaluation['reason'] or '')[:500] or None,
+    )
+    db.session.add(sub)
+    if final_status == 'approved':
+        current_user.has_paid = True
+    db.session.commit()
+
+    if final_status in ('approved', 'pending_review', 'flagged'):
+        notify_telegram_payment(sub, current_user, buf, mime_type)
+
+    if final_status == 'approved':
+        msg = 'تم التحقق من إيصال التحويل وتفعيل حسابك بالكامل فوراً!'
+    elif final_status == 'flagged':
+        msg = 'تم استلام طلبك بنجاح وهو قيد التحقق اليدوي من الإدارة قبل التفعيل.'
+    elif final_status == 'pending_review':
+        msg = 'تم استلام إيصالك بنجاح وجارٍ مراجعته سريعاً من الإدارة لتفعيل حسابك بدون أي خطوات إضافية منك.'
+    else:
+        msg = evaluation['reason']
+
+    return jsonify({
+        'submissionId': sub.id,
+        'status': final_status,
+        'unlocked': final_status == 'approved',
+        'amountEgp': evaluation['amount_egp'],
+        'referenceNumber': ref_num,
+        'message': msg,
+    })
 
 @app.route('/admin', methods=['GET', 'POST'])
 @login_required
@@ -1256,7 +3225,171 @@ def admin_panel():
     if not current_user.is_admin: return "Access Denied", 403
     
     requests = Payment.query.filter_by(status='Pending').all()
-    return render_template_string(admin_html, requests=requests)
+    all_subs = PaymentSubmission.query.order_by(PaymentSubmission.created_at.desc()).limit(100).all()
+    priority_order = {'flagged': 0, 'pending_review': 1, 'rejected': 2, 'approved': 3}
+    submissions = sorted(all_subs, key=lambda s: priority_order.get(s.status, 9))
+    return render_template_string(
+        admin_html,
+        requests=requests,
+        submissions=submissions,
+        reset_link=None,
+        reset_link_student_id=None,
+    )
+
+@app.route('/admin/generate-reset-link', methods=['POST'])
+@login_required
+def generate_reset_link():
+    if not current_user.is_admin: return redirect(url_for('main'))
+    sid = (request.form.get('student_id') or '').strip()
+    user = User.query.filter_by(student_id=sid).first()
+    if not user:
+        flash(f'Student ID {sid} is not registered yet.', 'error')
+        return redirect(url_for('admin_panel'))
+
+    tok = secrets.token_urlsafe(32)
+    reset_row = PasswordResetToken(
+        token=tok,
+        user_id=user.id,
+        expires_at=datetime.now(timezone.utc) + timedelta(hours=24),
+    )
+    db.session.add(reset_row)
+    db.session.commit()
+
+    link = _external_https_url('reset_password_with_token', token=tok)
+    requests = Payment.query.filter_by(status='Pending').all()
+    all_subs = PaymentSubmission.query.order_by(PaymentSubmission.created_at.desc()).limit(100).all()
+    priority_order = {'flagged': 0, 'pending_review': 1, 'rejected': 2, 'approved': 3}
+    submissions = sorted(all_subs, key=lambda s: priority_order.get(s.status, 9))
+    return render_template_string(
+        admin_html,
+        requests=requests,
+        submissions=submissions,
+        reset_link=link,
+        reset_link_student_id=user.student_id,
+    )
+
+@app.route('/reset-password/<token>', methods=['GET', 'POST'])
+def reset_password_with_token(token):
+    tok_row = PasswordResetToken.query.filter_by(token=token).first()
+    if not tok_row:
+        return render_template_string(reset_password_html, invalid_reason='This password reset link is invalid.'), 404
+    if tok_row.used_at is not None:
+        return render_template_string(reset_password_html, invalid_reason='This password reset link has already been used.'), 400
+    exp = tok_row.expires_at
+    if exp.tzinfo is None:
+        exp = exp.replace(tzinfo=timezone.utc)
+    if exp < datetime.now(timezone.utc):
+        return render_template_string(reset_password_html, invalid_reason='This password reset link has expired. Ask the admin for a new link.'), 400
+
+    user = db.session.get(User, tok_row.user_id)
+    if not user:
+        return render_template_string(reset_password_html, invalid_reason='Account not found.'), 404
+
+    if request.method == 'POST':
+        new_pw = request.form.get('password') or ''
+        confirm_pw = request.form.get('confirm_password') or ''
+        if len(new_pw) < 4:
+            return render_template_string(reset_password_html, invalid_reason=None, student_id=user.student_id, error_msg='Password must be at least 4 characters.')
+        if new_pw != confirm_pw:
+            return render_template_string(reset_password_html, invalid_reason=None, student_id=user.student_id, error_msg='Passwords do not match.')
+        user.password = generate_password_hash(new_pw)
+        tok_row.used_at = datetime.now(timezone.utc)
+        db.session.commit()
+        login_user(user)
+        return redirect(url_for('main'))
+
+    return render_template_string(reset_password_html, invalid_reason=None, student_id=user.student_id, error_msg=None)
+
+@app.route('/telegram/webhook', methods=['POST'])
+def telegram_webhook():
+    token, admin_chat_id = _telegram_config()
+    update = request.get_json(silent=True) or {}
+    cb = update.get('callback_query')
+    if cb and token and admin_chat_id:
+        cb_id = cb.get('id')
+        from_id = str((cb.get('from') or {}).get('id', ''))
+        msg = cb.get('message') or {}
+        chat_id = str((msg.get('chat') or {}).get('id', ''))
+        msg_id = msg.get('message_id')
+
+        if from_id != str(admin_chat_id) and chat_id != str(admin_chat_id):
+            if cb_id:
+                _telegram_api_json('answerCallbackQuery', {'callback_query_id': cb_id, 'text': 'Unauthorized', 'show_alert': True})
+            return jsonify({'ok': True}), 200
+
+        data = str(cb.get('data') or '')
+        if ':' in data:
+            action, raw_id = data.split(':', 1)
+            try:
+                sub_id = int(raw_id)
+            except ValueError:
+                sub_id = None
+
+            if sub_id and action in ('approve', 'reject'):
+                sub = db.session.get(PaymentSubmission, sub_id)
+                if sub:
+                    if action == 'approve':
+                        sub.status = 'approved'
+                        user = db.session.get(User, sub.user_id)
+                        if user:
+                            user.has_paid = True
+                        decision_text = 'APPROVED'
+                    else:
+                        sub.status = 'rejected'
+                        decision_text = 'REJECTED'
+                    db.session.commit()
+                    if cb_id:
+                        _telegram_api_json('answerCallbackQuery', {'callback_query_id': cb_id, 'text': f'Submission {sub_id} {decision_text}'})
+                    orig_caption = (msg.get('caption') or msg.get('text') or '').strip()
+                    new_caption = f"{orig_caption}\n\nDecision: {decision_text}"[:1000]
+                    if chat_id and msg_id:
+                        if msg.get('photo'):
+                            _telegram_api_json('editMessageCaption', {'chat_id': chat_id, 'message_id': msg_id, 'caption': new_caption, 'reply_markup': {'inline_keyboard': []}})
+                        else:
+                            _telegram_api_json('editMessageText', {'chat_id': chat_id, 'message_id': msg_id, 'text': new_caption, 'reply_markup': {'inline_keyboard': []}})
+                elif cb_id:
+                    _telegram_api_json('answerCallbackQuery', {'callback_query_id': cb_id, 'text': 'Submission not found'})
+    return jsonify({'ok': True}), 200
+
+@app.route('/admin/setup-telegram-webhook', methods=['POST'])
+@login_required
+def setup_telegram_webhook():
+    if not current_user.is_admin: return redirect(url_for('main'))
+    token, _ = _telegram_config()
+    if not token:
+        flash('TELEGRAM_BOT_TOKEN is not set in environment variables.', 'error')
+        return redirect(url_for('admin_panel'))
+    webhook_url = _external_https_url('telegram_webhook')
+    res = _telegram_api_json('setWebhook', {'url': webhook_url})
+    if res and res.get('ok'):
+        flash(f'Telegram webhook connected to {webhook_url}', 'success')
+    else:
+        desc = (res or {}).get('description', 'Request failed')
+        flash(f'Failed to set Telegram webhook: {desc}', 'error')
+    return redirect(url_for('admin_panel'))
+
+@app.route('/admin/submission/<int:sub_id>/approve')
+@login_required
+def approve_submission(sub_id):
+    if not current_user.is_admin: return redirect(url_for('main'))
+    sub = db.session.get(PaymentSubmission, sub_id)
+    if sub:
+        sub.status = 'approved'
+        user = db.session.get(User, sub.user_id)
+        if user:
+            user.has_paid = True
+        db.session.commit()
+    return redirect(url_for('admin_panel'))
+
+@app.route('/admin/submission/<int:sub_id>/reject')
+@login_required
+def reject_submission(sub_id):
+    if not current_user.is_admin: return redirect(url_for('main'))
+    sub = db.session.get(PaymentSubmission, sub_id)
+    if sub:
+        sub.status = 'rejected'
+        db.session.commit()
+    return redirect(url_for('admin_panel'))
 
 # Pre-Approve Logic
 @app.route('/admin/preapprove', methods=['POST'])
@@ -1350,7 +3483,9 @@ def main():
                 raw = match.iloc[0].to_dict()
                 formatted = {}
                 for k, v in raw.items():
-                    if isinstance(v, float):
+                    if pd.isna(v):
+                        formatted[k] = ''
+                    elif isinstance(v, float):
                         if '%' in k or k.upper() in ['%', 'PERCENTAGE']:
                             formatted[k] = f"{round(v*100, 2)}%" if v <= 1 else f"{round(v, 2)}%"
                         elif v.is_integer():
@@ -1462,19 +3597,20 @@ def main():
             match = sheet1_df[sheet1_df['ID'] == student_id]
             if not match.empty:
                 data = match.iloc[0]
-                curr_total = data.get('TOTAL', 0)
-                curr_pct = (curr_total / CURRENT_TOTAL_MAX) * 100
-                req_total_marks = (target_pct / 100) * FINAL_TOTAL_MAX
-                req_coming_marks = req_total_marks - curr_total
-                req_coming_pct = (req_coming_marks / REMAINING_MAX) * 100
-                
-                need_result = {
-                    'student_name': data.get('NAME'),
-                    'current_percentage': round(curr_pct, 2),
-                    'target_percentage': target_pct,
-                    'required_coming_score': round(req_coming_marks, 2),
-                    'required_coming_percentage': round(req_coming_pct, 2)
-                }
+                curr_total = data.get('TOTAL')
+                if pd.notna(curr_total):
+                    curr_pct = (curr_total / CURRENT_TOTAL_MAX) * 100
+                    req_total_marks = (target_pct / 100) * FINAL_TOTAL_MAX
+                    req_coming_marks = req_total_marks - curr_total
+                    req_coming_pct = (req_coming_marks / REMAINING_MAX) * 100
+                    
+                    need_result = {
+                        'student_name': data.get('NAME'),
+                        'current_percentage': round(curr_pct, 2),
+                        'target_percentage': target_pct,
+                        'required_coming_score': round(req_coming_marks, 2),
+                        'required_coming_percentage': round(req_coming_pct, 2)
+                    }
         except: pass
 
     elif mode == 'distance' and request.method == 'POST':
@@ -1483,17 +3619,19 @@ def main():
             match = sheet1_df[sheet1_df['ID'] == student_id]
             if not match.empty:
                 curr_score = match.iloc[0]['TOTAL']
-                curr_rank = (sheet1_df['TOTAL'] > curr_score).sum() + 1
-                sorted_df = sheet1_df.sort_values('TOTAL', ascending=False).reset_index(drop=True)
-                if target_rank <= len(sorted_df):
-                    target_score = sorted_df.iloc[target_rank - 1]['TOTAL']
-                    diff = target_score - curr_score
-                    distance_result = {
-                        'student_name': match.iloc[0]['NAME'],
-                        'current_rank': curr_rank,
-                        'target_rank': target_rank,
-                        'points_needed': round(diff, 2)
-                    }
+                if pd.notna(curr_score):
+                    curr_rank = (sheet1_df['TOTAL'] > curr_score).sum() + 1
+                    sorted_df = sheet1_df.sort_values('TOTAL', ascending=False).reset_index(drop=True)
+                    if target_rank <= len(sorted_df):
+                        target_score = sorted_df.iloc[target_rank - 1]['TOTAL']
+                        if pd.notna(target_score):
+                            diff = target_score - curr_score
+                            distance_result = {
+                                'student_name': match.iloc[0]['NAME'],
+                                'current_rank': curr_rank,
+                                'target_rank': target_rank,
+                                'points_needed': round(diff, 2)
+                            }
         except: pass
 
     return render_template_string(html_template, 
