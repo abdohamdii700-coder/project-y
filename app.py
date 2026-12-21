@@ -8,6 +8,7 @@ import hashlib
 import urllib.request
 import urllib.error
 import secrets
+from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from flask import Flask, render_template_string, request, redirect, url_for, flash, send_file, jsonify
 from flask_sqlalchemy import SQLAlchemy
@@ -105,6 +106,372 @@ except Exception as e:
     print(f"Residency Data Error: {e}")
     residency_24_df = pd.DataFrame()
     residency_25_df = pd.DataFrame()
+    residency_26_df = pd.DataFrame()
+
+# ---------------------------------------------------------
+# 2B. RESIDENCY PREDICTION ENGINE (PORTED FROM PROJECT X)
+# ---------------------------------------------------------
+DEFAULT_HOSPITAL = 'المستشفى الرئيسي – الإسكندرية'
+
+HOSPITAL_MAP = {
+    'الطلبة':                          'مستشفى الطلبة',
+    'مستشفى الطلبة':                   'مستشفى الطلبة',
+    'طلبة الجامعة':                    'مستشفى الطلبة',
+    'برج العرب':                       'برج العرب',
+    'معهد بحوث':                       'معهد البحوث الطبية',
+    'معهد البحوث':                     'معهد البحوث الطبية',
+    'معهد البحوث الطبية':              'معهد البحوث الطبية',
+    'معهد البحوث الطبية لأبحاث':       'معهد البحوث الطبية',
+    'سموحة':                           'مستشفى سموحة',
+    'مستشفى سموحة':                    'مستشفى سموحة',
+    'المعهد العالي للصحة العامة':      'المعهد العالي للصحة العامة',
+    'الرئيسي الجامعي':                 DEFAULT_HOSPITAL,
+    'الشاطبي':                         DEFAULT_HOSPITAL,
+    'شاطبي':                           DEFAULT_HOSPITAL,
+    'الحضرة':                          DEFAULT_HOSPITAL,
+    'كلية الطب':                       DEFAULT_HOSPITAL,
+}
+
+UNIT_TO_SPECIALTY = {
+    'وحدة الغدد الصماء':                      'باطنة غدد',
+    'وحدة الأمراض الروماتيزمية':               'باطنة روماتيزم',
+    'وحدة الجهاز الهضمي':                     'باطنة جهاز هضمي',
+    'وحدة أمراض الكبد والمرارة والبنكرياس':    'باطنة كبد',
+    'وحدة السكر والميتابوليزم':                'باطنة سكر',
+    'وحدة أمراض وزراعة الكلى':                'باطنة كلى',
+    'وحدة أمراض الدم':                        'باطنة دم',
+    'وحدة طب المسنين':                        'باطنة مسنين',
+    'وحدة الجهاز الهضمي العلوي والكبد ب':     'جراحة جهاز هضمي',
+    'وحدة الجهاز الهضمي العلوي والكبد':       'جراحة جهاز هضمي',
+    'وحدة جراحة الأورام':                     'جراحة أورام',
+    'وحدة جراحة الأوعية الدموية':             'جراحة أوعية',
+    'وحدة جراحة الرأس والعنق':                'جراحة رأس وعنق',
+    'وحدة جراحة الشرج والقولون':              'جراحة شرج وقولون',
+}
+
+NON_HOSPITAL_MAP = {
+    'باثولوجي':                                    'باثولوجي',
+    'وراثة':                                        'وراثة',
+    'قسم طب الأطفال':                              None,
+    'ادارة المستشفيات':                             'ادارة مستشفيات',
+    'الادارة والتخطيط والسياسة الصحية':            'ادارة صحية',
+    'طب صناعات':                                    'طب صناعات',
+    'صحة عامة':                                     'صحة عامة',
+    'صحة الام والطفل':                              'صحة أم وطفل',
+    'صحة المسنين':                                  'صحة مسنين',
+}
+
+SPECIALTY_NORM = {
+    'القلب والأوعية الدموية':                       'قلب وأوعية دموية',
+    'أمراض القلب والأوعية الدموية':                'قلب وأوعية دموية',
+    'طب الأطفال':                                   'أطفال',
+    'جراحة الأطفال':                                'جراحة أطفال',
+    'العناية المركزة للأطفال بجراحة الأطفال':      'عناية جراحة أطفال',
+    'العناية المركزة للأطفال بجراحة المخ والأعصاب': 'عناية مخ وأعصاب',
+    'جراحة العظام والإصابات':                      'جراحة عظام',
+    'جراحة العظام والاصابات':                      'جراحة عظام',
+    'جراحة القلب والصدر':                          'جراحة قلب وصدر',
+    'الجراحة العامة':                               'جراحة',
+    'الجراحة التجريبية والاكلينيكية':              'جراحة',
+    'الباطنة العامة':                               'باطنة',
+    'الباطنة التجريبية والاكلينيكية':              'باطنة',
+    'الباطنه التجريبية والاكلينيكية':              'باطنة',
+    'الباطنة':                                      'باطنة',
+    'أمراض الدم':                                   'باطنة دم',
+    'أمراض النساء والتوليد':                       'نسا وتوليد',
+    'الأمراض الجلدية والتناسلية وأمراض الذكورة':   'جلدية',
+    'الأمراض الصدرية':                             'صدرية',
+    'الأنف والأذن والحنجرة':                       'أنف وأذن وحنجرة',
+    'الانف والاذن والحنجرة':                       'أنف وأذن وحنجرة',
+    'الروماتيزم والتأهيل والطب الطبيعي':           'طب طبيعي',
+    'التخدير والعناية المركزة الجراحية':           'تخدير وعناية',
+    'التخدير وعلاج الألم':                         'تخدير',
+    'التخدير وعلاج الالم':                         'تخدير',
+    'أمراض المخ والأعصاب والطب النفسي':            'نفسية وعصبية',
+    'جراحة المخ والاعصاب':                         'جراحة مخ وأعصاب',
+    'الأشعة التشخيصية':                            'أشعة تشخيصية',
+    'الاشعة التشخيصية':                            'أشعة تشخيصية',
+    'الأشعة التشخيصية والتداخلية':                 'أشعة',
+    'الاشعة التشخيصية والتداخلية':                 'أشعة',
+    'علاج الأورام والطب النووى':                   'علاج الأورام والطب النووي',
+    'علاج ابحاث الأورام':                          'علاج الأورام والطب النووي',
+    'جراحة المسالك البولية':                       'جراحة مسالك',
+    'جراحة المسالك':                               'جراحة مسالك',
+    'جراحة التجميل':                               'جراحة تجميل',
+    'الطب الشرعي':                                 'طب شرعي',
+    'طب الطوارئ':                                  'طوارئ',
+    'طب الطوارئ والاصابات':                        'طوارئ',
+    'طب المجتمع':                                  'طب مجتمع',
+    'الباثولوجيا':                                  'باثولوجي',
+    'الباثولوجيا الإكلينيكية':                     'كلينيكال باثولوجي',
+    'الباثولوجيا الاكلينيكية':                     'كلينيكال باثولوجي',
+    'التشريح':                                      'اناتومي',
+    'الفارماكولوجي':                                'فارما',
+    'الفسيولوجيا':                                  'فسيولوجي',
+    'الميكروبيولوجيا':                              'ميكروبيولوجي',
+    'الاحياء الدقيقة':                              'ميكروبيولوجي',
+    'الهستولوجيا':                                  'هستولوجي',
+    'الكيمياء الحيوية':                             'بايوكيمستري',
+    'الطفيليات':                                    'باراسيتولوجي',
+    'الوراثة الانسانية':                            'وراثة',
+    'المعلوماتية الحيوية الطبية والاحصاء الطبي':    'بيوانفورماتيكس',
+    'الاحصاءات الحيوية':                            'احصاء حيوي',
+    'الوبائيات':                                    'صحة عامة',
+    'التغذية':                                      'تغذية',
+    'التعليم الطبي':                                'تعليم طبي',
+    'الادارة الصحية والعلوم السلوكية':              'ادارة مستشفيات',
+    'صحة الاسرة':                                   'صحة الاسرة',
+    'الأمراض الجلدية والتناسلية':                   'جلدية',
+    'المخ والأعصاب والطب النفسي':                    'نفسية وعصبية',
+    'باطنة عامة':                                    'باطنة',
+    'باطنة عامة وحدة أمراض الدم':                    'باطنة دم',
+    'وحدة أمراض الدم':                               'باطنة دم',
+    'باطنة عامة وحدة الأمراض الروماتيزمية':           'باطنة روماتيزم',
+    'باطنة عامة وحدة الجهاز الهضمي':                 'باطنة جهاز هضمي',
+    'باطنة عامة وحدة السكر والميتابوليزم':           'باطنة سكر',
+    'باطنة عامة وحدة الغدد':                         'باطنة غدد',
+    'باطنة عامة وحدة الكبد والمرارة':                'باطنة كبد',
+    'باطنة عامة وحدة الكلى':                         'باطنة كلى',
+    'باطنة وحدة أمراض الكلى':                        'باطنة كلى',
+    'وحدة أمراض الكلى':                              'باطنة كلى',
+    'باطنة عامة وحدة طب المسنين':                    'باطنة مسنين',
+    'تخدير وعناية مركزة جراحية':                     'تخدير وعناية',
+    'تخدير وعناية مركزة جراحية وعلاج الألم':         'تخدير وعناية',
+    'تشريح':                                         'اناتومي',
+    'جراحة الأوعية الدموية':                         'جراحة أوعية',
+    'جراحة العظام':                                  'جراحة عظام',
+    'جراحة المخ والأعصاب':                           'جراحة مخ وأعصاب',
+    'جراحة تجريبية':                                 'جراحة',
+    'جراحة عامة':                                    'جراحة',
+    'جراحة عامة وحدة الأوعية الدموية':               'جراحة أوعية',
+    'جراحة عامة وحدة التجميل':                       'جراحة تجميل',
+    'جراحة عامة وحدة جراحة التجميل':                 'جراحة تجميل',
+    'جراحة عامة وحدة الجهاز الهضمي والكبد أ (Hepatobiliary)': 'جراحة كبد ومرارة',
+    'جراحة عامة وحدة الجهاز الهضمي والكبد ب (GIT)':  'جراحة جهاز هضمي',
+    'جراحة عامة وحدة الجهاز هضمي والكبد ب (GIT)':    'جراحة جهاز هضمي',
+    'جراحة عامة وحدة الرأس والعنق':                  'جراحة رأس وعنق',
+    'جراحة عامة وحدة الشرج والقولون':                'جراحة شرج وقولون',
+    'جراحة عامة وحدة جراحة الأطفال':                 'جراحة أطفال',
+    'جراحة عامة وحدة جراحة الأورام':                 'جراحة أورام',
+    'طب الطوارئ والإصابات':                          'طوارئ',
+    'طب المجتمع - الصحة العامة':                     'صحة عامة',
+    'طب المجتمع - صحة عامة':                         'صحة عامة',
+    'طب المجتمع - طب الصناعات':                       'طب صناعات',
+    'طفيليات/باراسايتولوجي':                          'باراسيتولوجي',
+    'طفيليات/باراسيتولوجي':                           'باراسيتولوجي',
+    'علاج الأورام':                                  'علاج الأورام والطب النووي',
+    'فارماكولوجي':                                   'فارما',
+    'كيمياء حيوية':                                  'بايوكيمستري',
+    'مايكروبايولوجي':                                'ميكروبيولوجي',
+    'هيستولوجي':                                     'هستولوجي',
+    'وحدة العناية المركزة بجراحة الأطفال':           'عناية جراحة أطفال',
+    'وحدة العناية المركزة بجراحة المخ والأعصاب أطفال': 'عناية مخ وأعصاب',
+    'وحدة العناية المركزة لجراحة المخ والأعصاب أطفال': 'عناية مخ وأعصاب',
+    'باثولوجية كيميائية':                            'الباثولوجية الكيميائية',
+}
+
+
+def _clean_cell(val):
+    if pd.isna(val):
+        return ''
+    return str(val).strip()
+
+
+def _parse_rank(val):
+    s = _clean_cell(val)
+    if not s or s == '-':
+        return None
+    try:
+        return int(float(s))
+    except (ValueError, TypeError):
+        return None
+
+
+def _normalize_specialty(raw: str) -> str:
+    cleaned = re.sub(r'\s+', ' ', str(raw).strip())
+    return SPECIALTY_NORM.get(cleaned, cleaned)
+
+
+def get_canonical_entry(raw_name: str, raw_hospital: str = None):
+    raw = str(raw_name).strip()
+
+    if raw_hospital is not None:
+        hosp_clean = str(raw_hospital).strip()
+        hospital = (
+            DEFAULT_HOSPITAL
+            if (not hosp_clean or hosp_clean == '-')
+            else HOSPITAL_MAP.get(hosp_clean, hosp_clean)
+        )
+        return _normalize_specialty(raw), hospital
+
+    unit_m = re.search(r'\(([^)]*وحدة[^)]*)\)', raw)
+    if unit_m:
+        unit_text = unit_m.group(1).strip()
+        for key, canonical in UNIT_TO_SPECIALTY.items():
+            if key in unit_text:
+                return canonical, DEFAULT_HOSPITAL
+        base = re.sub(r'\s*\([^)]+\)', '', raw).strip()
+        return _normalize_specialty(base), DEFAULT_HOSPITAL
+
+    paren_m = re.match(r'^(.*?)\s*\(([^)]+)\)\s*$', raw)
+    if paren_m:
+        base_part = paren_m.group(1).strip()
+        paren_part = paren_m.group(2).strip()
+
+        if paren_part in NON_HOSPITAL_MAP:
+            override = NON_HOSPITAL_MAP[paren_part]
+            if override is None:
+                return _normalize_specialty(base_part), DEFAULT_HOSPITAL
+            return override, DEFAULT_HOSPITAL
+
+        hospital = HOSPITAL_MAP.get(paren_part, paren_part)
+        return _normalize_specialty(base_part), hospital
+
+    return _normalize_specialty(raw), DEFAULT_HOSPITAL
+
+
+def _normalize_26_row(row):
+    rank_num = _parse_rank(row.get('RANK', ''))
+    res_raw = _clean_cell(row.get('RESIDENCY', ''))
+    hosp_raw = _clean_cell(row.get('HOSPITAL', ''))
+    status_raw = _clean_cell(row.get('STATUS', ''))
+    waiting_raw = _clean_cell(row.get('WAITING', ''))
+    notes_raw = _clean_cell(row.get('NOTES', ''))
+
+    has_residency = bool(res_raw and res_raw != '-' and res_raw.lower() != 'nan')
+    if status_raw == 'بوست':
+        status = 'بوست'
+        residency_display = res_raw if has_residency else '-'
+    elif has_residency:
+        status = 'بدون بوست'
+        residency_display = res_raw
+    elif waiting_raw == 'Waiting':
+        status = 'ويتنج'
+        residency_display = 'ويتنج'
+    else:
+        status = 'لم يحضر'
+        residency_display = 'لم يحضر'
+
+    hospital_display = hosp_raw if (hosp_raw and hosp_raw != '-' and hosp_raw.lower() != 'nan') else '-'
+    notes_display = notes_raw if (notes_raw and notes_raw != '-' and notes_raw.lower() != 'nan') else ''
+
+    return {
+        'RANK': str(rank_num) if rank_num is not None else '-',
+        'RESIDENCY': residency_display,
+        'HOSPITAL': hospital_display,
+        'STATUS': status,
+        'NOTES': notes_display,
+        '_raw_residency': res_raw if has_residency else '',
+        '_raw_hospital': hosp_raw,
+    }
+
+
+def _build_records(df24, df25, df26=None):
+    records = []
+    for year, df in [('2024', df24), ('2025', df25)]:
+        if df is None or df.empty:
+            continue
+        for _, row in df.iterrows():
+            rank_num = _parse_rank(row.get('RANK', ''))
+            if rank_num is None:
+                continue
+            residency = _clean_cell(row.get('RESIDENCY', ''))
+            if not residency or residency.lower() == 'nan':
+                continue
+            status = _clean_cell(row.get('STATUS', ''))
+            specialty, hospital = get_canonical_entry(residency)
+            records.append({
+                'year': year,
+                'rank': rank_num,
+                'specialty': specialty,
+                'hospital': hospital,
+                'is_post': status == 'بوست',
+                'status': status,
+            })
+
+    if df26 is not None and not df26.empty:
+        for _, row in df26.iterrows():
+            norm = _normalize_26_row(row)
+            rank_num = _parse_rank(norm['RANK'])
+            if rank_num is None or not norm['_raw_residency']:
+                continue
+            specialty, hospital = get_canonical_entry(norm['_raw_residency'], norm['_raw_hospital'])
+            status = norm['STATUS']
+            records.append({
+                'year': '2026',
+                'rank': rank_num,
+                'specialty': specialty,
+                'hospital': hospital,
+                'is_post': status == 'بوست',
+                'status': status,
+            })
+
+    return records
+
+
+def _calc_probability(student_rank, min_rank, max_rank):
+    if max_rank == 0:
+        return 5
+    if student_rank <= min_rank:
+        return 95
+    if student_rank > max_rank * 1.3:
+        return 3
+    if student_rank > max_rank:
+        excess = student_rank - max_rank
+        buffer = max_rank * 0.3
+        return max(4, int(30 * (1 - excess / buffer)))
+    span = max_rank - min_rank
+    if span == 0:
+        return 90
+    pos = student_rank - min_rank
+    return max(30, int(95 - 65 * pos / span))
+
+
+def get_summary_top3(post_preds):
+    if not post_preds:
+        return []
+    max_min_rank = max(p['min_rank'] for p in post_preds) or 1
+    scored = []
+    for p in post_preds:
+        prob_norm = p['probability'] / 100
+        prestige = 0.15 + 0.85 * (1 - p['min_rank'] / max_min_rank)
+        score = prob_norm * prestige
+        scored.append((score, p))
+    scored.sort(key=lambda x: -x[0])
+    return [p for _, p in scored[:3]]
+
+
+def get_residency_predictions(student_rank: int, df24, df25, df26=None):
+    records = _build_records(df24, df25, df26)
+    valid = [r for r in records if r['status'] in ('بوست', 'بدون بوست')]
+
+    groups = defaultdict(list)
+    for r in valid:
+        groups[(r['specialty'], r['hospital'], r['is_post'])].append(r)
+
+    post_list, nopost_list = [], []
+    for (specialty, hospital, is_post), grp in groups.items():
+        ranks = [r['rank'] for r in grp]
+        min_rank = min(ranks)
+        max_rank = max(ranks)
+        years = sorted(set(r['year'] for r in grp))
+        prob = _calc_probability(student_rank, min_rank, max_rank)
+
+        entry = {
+            'specialty': specialty,
+            'hospital': hospital,
+            'is_post': is_post,
+            'probability': prob,
+            'min_rank': min_rank,
+            'max_rank': max_rank,
+            'years': years,
+            'sample_size': len(grp),
+        }
+        (post_list if is_post else nopost_list).append(entry)
+
+    post_list.sort(key=lambda x: (-x['probability'], x['min_rank']))
+    nopost_list.sort(key=lambda x: (-x['probability'], x['min_rank']))
+    return post_list, nopost_list
 #---------------------------------------------------------
 # 3. DATABASE MODELS
 # ---------------------------------------------------------
@@ -1322,7 +1689,7 @@ _auth_aside_features = """<ul class="auth-features">
         </span>
         <div>
             <div class="auth-feature-title">Residency matching archive</div>
-            <div class="auth-feature-desc">Filterable records for 2024, 2025, and 2026 placements with CSV export.</div>
+            <div class="auth-feature-desc">Filterable 2024–2026 placements, CSV export, and rank-based residency match predictor.</div>
         </div>
     </li>
 </ul>"""
@@ -2756,6 +3123,7 @@ html_template = f"""<!doctype html>
             <a href="/?mode=distance" class="nav-btn {{{{ 'active' if mode == 'distance' else '' }}}}">How Far I Am</a>
             <a href="/?mode=need" class="nav-btn {{{{ 'active' if mode == 'need' else '' }}}}">How Much I Need</a>
             <a href="/residency?year=2026" class="nav-btn">Residency Matching</a>
+            <a href="/residency/predict" class="nav-btn">Residency Predictor</a>
             {{% if current_user.is_admin %}}
                 <a href="/admin" class="nav-btn admin">Admin Panel</a>
             {{% endif %}}
@@ -3047,6 +3415,7 @@ residency_template = f"""<!doctype html>
             <a href="/residency?year=2024" class="nav-btn {{{{ 'active' if year == '2024' else '' }}}}">2024</a>
             <a href="/residency?year=2025" class="nav-btn {{{{ 'active' if year == '2025' else '' }}}}">2025</a>
             <a href="/residency?year=2026" class="nav-btn {{{{ 'active' if year == '2026' else '' }}}}">2026</a>
+            <a href="/residency/predict" class="nav-btn">Residency Predictor</a>
             <a href="/residency/download?year={{{{ year }}}}" class="nav-btn export">Download CSV ({{{{ year }}}})</a>
         </div>
 
@@ -3096,6 +3465,912 @@ residency_template = f"""<!doctype html>
             </div>
         {{% endif %}}
     </div>
+</body>
+</html>"""
+
+predict_template = f"""<!doctype html>
+<html lang="en" dir="ltr">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Residency Predictor - CliniQ Ranking</title>
+    <link rel="icon" type="image/png" href="{{{{ url_for('static', filename='logoTB.png') }}}}">
+    {cliniq_fonts}
+    <style>
+        {cliniq_tokens_css}
+        body {{
+            background-color: var(--bg);
+            color: var(--ink);
+            padding: 24px 16px 48px;
+        }}
+        .tabular {{ font-variant-numeric: tabular-nums; }}
+        .container {{
+            margin: 0 auto;
+            max-width: 1180px;
+            width: 100%;
+            background-color: var(--surface);
+            border: 1px solid var(--border);
+            padding: 24px 28px 34px;
+            border-radius: 16px;
+            box-shadow: 0 8px 30px rgba(28, 67, 115, 0.05);
+        }}
+        .header {{
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            flex-wrap: wrap;
+            gap: 16px;
+            padding-bottom: 20px;
+            border-bottom: 1px solid var(--border);
+            margin-bottom: 22px;
+        }}
+        .header-content {{ display: flex; align-items: center; gap: 16px; }}
+        .header-meta {{ font-size: 13px; color: var(--muted-ink); }}
+        .header-meta a {{ color: var(--primary-600); text-decoration: none; font-weight: 600; }}
+        .header-meta a:hover {{ text-decoration: underline; }}
+        .header-right {{ display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }}
+        .id-pill {{
+            font-family: var(--font-mono);
+            font-size: 13px;
+            font-weight: 600;
+            color: var(--primary-800);
+            background-color: var(--primary-50);
+            border: 1px solid var(--primary-200);
+            padding: 7px 12px;
+            border-radius: 8px;
+        }}
+        .logout-btn {{
+            background-color: var(--surface);
+            color: var(--danger);
+            border: 1px solid var(--danger-border);
+            padding: 8px 15px;
+            border-radius: 8px;
+            text-decoration: none;
+            font-weight: 600;
+            font-size: 13px;
+            transition: background-color 0.15s ease;
+        }}
+        .logout-btn:hover {{ background-color: var(--danger-bg); }}
+
+        .nav-buttons {{
+            display: flex;
+            justify-content: center;
+            gap: 10px;
+            margin: 0 0 24px;
+            flex-wrap: wrap;
+        }}
+        .nav-btn {{
+            padding: 10px 18px;
+            font-size: 14px;
+            font-weight: 600;
+            border: 1px solid var(--border);
+            border-radius: 9px;
+            cursor: pointer;
+            transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+            text-decoration: none;
+            color: var(--ink);
+            background-color: var(--surface);
+        }}
+        .nav-btn:hover {{
+            background-color: var(--primary-50);
+            border-color: var(--primary-200);
+            color: var(--primary-700);
+        }}
+        .nav-btn.active {{
+            background-color: var(--primary-600);
+            border-color: var(--primary-600);
+            color: var(--on-primary);
+        }}
+        .nav-btn.admin {{
+            background-color: var(--primary-50);
+            border-color: var(--primary-200);
+            color: var(--primary-700);
+        }}
+
+        /* Hero banner */
+        .pred-hero {{
+            position: relative;
+            overflow: hidden;
+            border-radius: 14px;
+            background: linear-gradient(155deg, var(--primary-700) 0%, var(--primary-800) 100%);
+            color: var(--on-primary);
+            padding: 28px 30px;
+            margin-bottom: 20px;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 24px;
+            flex-wrap: wrap;
+        }}
+        .pred-hero::before {{
+            content: "";
+            position: absolute;
+            inset: 0;
+            background-image:
+                linear-gradient(to right, rgba(255,255,255,0.05) 1px, transparent 1px),
+                linear-gradient(to bottom, rgba(255,255,255,0.05) 1px, transparent 1px);
+            background-size: 40px 40px;
+            pointer-events: none;
+        }}
+        .pred-hero-main {{
+            position: relative;
+            z-index: 1;
+            max-width: 600px;
+        }}
+        .pred-eyebrow {{
+            display: inline-block;
+            font-size: 11px;
+            font-weight: 700;
+            letter-spacing: 0.08em;
+            text-transform: uppercase;
+            padding: 5px 10px;
+            border-radius: 6px;
+            background-color: rgba(255,255,255,0.14);
+            border: 1px solid rgba(255,255,255,0.2);
+            color: var(--on-primary);
+            margin-bottom: 12px;
+        }}
+        .pred-hero h1 {{
+            font-family: var(--font-display);
+            font-size: 28px;
+            font-weight: 700;
+            line-height: 1.2;
+            letter-spacing: -0.02em;
+            margin: 0 0 8px;
+            color: var(--on-primary);
+        }}
+        .pred-hero p {{
+            font-size: 14px;
+            line-height: 1.55;
+            color: rgba(255,255,255,0.84);
+            margin: 0;
+        }}
+        .pred-hero-kpis {{
+            position: relative;
+            z-index: 1;
+            display: grid;
+            grid-template-columns: repeat(3, minmax(112px, 1fr));
+            gap: 12px;
+        }}
+        .hero-kpi {{
+            background-color: rgba(255,255,255,0.1);
+            border: 1px solid rgba(255,255,255,0.18);
+            border-radius: 10px;
+            padding: 12px 14px;
+            text-align: left;
+        }}
+        .hero-kpi-label {{
+            font-size: 11px;
+            font-weight: 600;
+            text-transform: uppercase;
+            letter-spacing: 0.05em;
+            color: rgba(255,255,255,0.74);
+            margin-bottom: 4px;
+        }}
+        .hero-kpi-value {{
+            font-family: var(--font-display);
+            font-size: 22px;
+            font-weight: 700;
+            color: var(--on-primary);
+            line-height: 1.15;
+        }}
+
+        /* Simulator bar */
+        .sim-bar {{
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 16px;
+            flex-wrap: wrap;
+            padding: 16px 20px;
+            border-radius: 12px;
+            background-color: var(--surface-muted);
+            border: 1px solid var(--border);
+            margin-bottom: 22px;
+        }}
+        .sim-identity {{
+            display: flex;
+            align-items: center;
+            gap: 12px;
+            flex-wrap: wrap;
+        }}
+        .sim-name {{
+            font-family: var(--font-display);
+            font-size: 17px;
+            font-weight: 700;
+            color: var(--ink);
+            margin: 0;
+        }}
+        .rank-badge {{
+            font-size: 12px;
+            font-weight: 600;
+            padding: 5px 10px;
+            border-radius: 999px;
+            background-color: var(--primary-50);
+            border: 1px solid var(--primary-200);
+            color: var(--primary-800);
+        }}
+        .rank-badge.sim {{
+            background-color: var(--warning-bg);
+            border-color: var(--warning-border);
+            color: var(--warning);
+        }}
+        .sim-form {{
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            flex-wrap: wrap;
+        }}
+        .sim-input {{
+            font-family: var(--font-body);
+            font-size: 14px;
+            padding: 9px 12px;
+            border: 1px solid var(--border);
+            border-radius: 8px;
+            background-color: var(--surface);
+            color: var(--ink);
+            width: 195px;
+            transition: border-color 0.15s ease, box-shadow 0.15s ease;
+        }}
+        .sim-input.admin-id {{ width: 135px; }}
+        .sim-input:focus {{
+            border-color: var(--primary-600);
+            box-shadow: 0 0 0 3px var(--primary-100);
+            outline: none;
+        }}
+        .btn-sim {{
+            font-family: var(--font-body);
+            font-size: 14px;
+            font-weight: 600;
+            padding: 9px 18px;
+            border-radius: 8px;
+            border: 1px solid var(--primary-600);
+            background-color: var(--primary-600);
+            color: var(--on-primary);
+            cursor: pointer;
+            transition: background-color 0.15s ease;
+        }}
+        .btn-sim:hover {{ background-color: var(--primary-700); }}
+        .btn-reset {{
+            font-size: 13px;
+            font-weight: 600;
+            padding: 9px 14px;
+            border-radius: 8px;
+            border: 1px solid var(--border);
+            background-color: var(--surface);
+            color: var(--ink);
+            text-decoration: none;
+            transition: background-color 0.15s ease, border-color 0.15s ease;
+        }}
+        .btn-reset:hover {{
+            background-color: var(--primary-50);
+            border-color: var(--primary-200);
+            color: var(--primary-700);
+        }}
+
+        /* Error / notice */
+        .pred-alert {{
+            padding: 14px 16px;
+            border-radius: 10px;
+            background-color: var(--danger-bg);
+            border: 1px solid var(--danger-border);
+            color: var(--danger);
+            font-size: 14px;
+            font-weight: 600;
+            margin-bottom: 20px;
+        }}
+
+        /* Top 3 recommendations */
+        .section-heading {{
+            display: flex;
+            align-items: baseline;
+            justify-content: space-between;
+            flex-wrap: wrap;
+            gap: 8px;
+            margin: 0 0 12px;
+        }}
+        .section-heading h2 {{
+            font-family: var(--font-display);
+            font-size: 17px;
+            font-weight: 700;
+            color: var(--ink);
+            margin: 0;
+        }}
+        .section-heading span {{
+            font-size: 13px;
+            color: var(--muted-ink);
+        }}
+        .top3-grid {{
+            display: grid;
+            grid-template-columns: repeat(3, minmax(0, 1fr));
+            gap: 14px;
+            margin-bottom: 22px;
+        }}
+        .top3-card {{
+            border: 1px solid var(--border);
+            border-radius: 12px;
+            padding: 16px 18px;
+            background-color: var(--surface);
+            display: flex;
+            flex-direction: column;
+            gap: 10px;
+            border-top: 3px solid var(--primary-600);
+        }}
+        .top3-card-top {{
+            display: flex;
+            align-items: flex-start;
+            justify-content: space-between;
+            gap: 10px;
+        }}
+        .top3-rank-idx {{
+            font-family: var(--font-mono);
+            font-size: 12px;
+            font-weight: 700;
+            color: var(--muted-ink);
+        }}
+        .prob-pill {{
+            font-size: 12px;
+            font-weight: 700;
+            padding: 4px 10px;
+            border-radius: 999px;
+            white-space: nowrap;
+        }}
+        .prob-pill.high {{
+            background-color: var(--success-bg);
+            color: var(--success);
+            border: 1px solid var(--success-border);
+        }}
+        .prob-pill.med {{
+            background-color: var(--warning-bg);
+            color: var(--warning);
+            border: 1px solid var(--warning-border);
+        }}
+        .prob-pill.low {{
+            background-color: var(--danger-bg);
+            color: var(--danger);
+            border: 1px solid var(--danger-border);
+        }}
+        .top3-spec {{
+            font-family: var(--font-display);
+            font-size: 17px;
+            font-weight: 700;
+            color: var(--ink);
+            line-height: 1.35;
+        }}
+        .top3-hosp {{
+            font-size: 13px;
+            color: var(--muted-ink);
+        }}
+        .top3-meta {{
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 8px;
+            padding-top: 10px;
+            border-top: 1px solid var(--border);
+            font-size: 12px;
+            color: var(--muted-ink);
+        }}
+        .top3-meta strong {{ color: var(--ink); }}
+
+        /* KPI strip */
+        .kpi-strip {{
+            display: grid;
+            grid-template-columns: repeat(4, minmax(0, 1fr));
+            gap: 12px;
+            margin-bottom: 24px;
+        }}
+        .kpi-tile {{
+            border: 1px solid var(--border);
+            border-radius: 12px;
+            padding: 14px 16px;
+            background-color: var(--primary-50);
+        }}
+        .kpi-tile.neutral {{ background-color: var(--surface); }}
+        .kpi-tile.good {{ background-color: var(--success-bg); border-color: var(--success-border); }}
+        .kpi-label {{
+            font-size: 12px;
+            font-weight: 600;
+            color: var(--muted-ink);
+            margin-bottom: 4px;
+        }}
+        .kpi-tile.good .kpi-label {{ color: var(--success); }}
+        .kpi-val {{
+            font-family: var(--font-display);
+            font-size: 26px;
+            font-weight: 700;
+            color: var(--primary-800);
+            line-height: 1.15;
+        }}
+        .kpi-tile.neutral .kpi-val {{ color: var(--ink); }}
+        .kpi-tile.good .kpi-val {{ color: var(--success); }}
+
+        /* Tabs */
+        .tab-strip {{
+            display: flex;
+            gap: 8px;
+            border-bottom: 1px solid var(--border);
+            margin-bottom: 16px;
+        }}
+        .tab-btn {{
+            display: inline-flex;
+            align-items: center;
+            gap: 8px;
+            padding: 11px 18px;
+            font-family: var(--font-body);
+            font-size: 14px;
+            font-weight: 600;
+            color: var(--muted-ink);
+            background: transparent;
+            border: none;
+            border-bottom: 2px solid transparent;
+            cursor: pointer;
+            margin-bottom: -1px;
+            transition: color 0.15s ease, border-color 0.15s ease;
+        }}
+        .tab-btn:hover {{ color: var(--primary-700); }}
+        .tab-btn.is-active {{
+            color: var(--primary-700);
+            border-bottom-color: var(--primary-600);
+        }}
+        .tab-count {{
+            font-size: 12px;
+            font-weight: 700;
+            padding: 2px 8px;
+            border-radius: 999px;
+            background-color: var(--surface-muted);
+            color: var(--muted-ink);
+        }}
+        .tab-btn.is-active .tab-count {{
+            background-color: var(--primary-100);
+            color: var(--primary-700);
+        }}
+        .tab-pane {{ display: none; }}
+        .tab-pane.is-active {{ display: block; }}
+
+        /* Toolbar */
+        .toolbar-row {{
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 12px;
+            flex-wrap: wrap;
+            margin-bottom: 14px;
+        }}
+        .filter-group {{ display: flex; gap: 6px; flex-wrap: wrap; }}
+        .chip-btn {{
+            font-family: var(--font-body);
+            font-size: 13px;
+            font-weight: 600;
+            padding: 7px 13px;
+            border-radius: 999px;
+            border: 1px solid var(--border);
+            background-color: var(--surface);
+            color: var(--muted-ink);
+            cursor: pointer;
+            transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+        }}
+        .chip-btn:hover {{
+            border-color: var(--primary-200);
+            color: var(--primary-700);
+            background-color: var(--primary-50);
+        }}
+        .chip-btn.is-active {{
+            background-color: var(--primary-600);
+            border-color: var(--primary-600);
+            color: var(--on-primary);
+        }}
+        .search-inline {{
+            font-family: var(--font-body);
+            font-size: 14px;
+            padding: 8px 14px;
+            border: 1px solid var(--border);
+            border-radius: 9px;
+            background-color: var(--surface);
+            color: var(--ink);
+            min-width: 240px;
+            transition: border-color 0.15s ease, box-shadow 0.15s ease;
+        }}
+        .search-inline:focus {{
+            border-color: var(--primary-600);
+            box-shadow: 0 0 0 3px var(--primary-100);
+            outline: none;
+        }}
+
+        /* Predictions table */
+        .table-wrap {{
+            overflow-x: auto;
+            border: 1px solid var(--border);
+            border-radius: 12px;
+            background-color: var(--surface);
+        }}
+        .pred-table {{
+            width: 100%;
+            border-collapse: collapse;
+            font-size: 14px;
+            min-width: 680px;
+        }}
+        .pred-table thead th {{
+            background-color: var(--primary-700);
+            color: var(--on-primary);
+            font-weight: 600;
+            font-size: 13px;
+            text-align: left;
+            padding: 12px 14px;
+            white-space: nowrap;
+        }}
+        .pred-table tbody td {{
+            padding: 12px 14px;
+            border-top: 1px solid var(--border);
+            vertical-align: middle;
+            color: var(--ink);
+        }}
+        .pred-table tbody tr:hover {{ background-color: var(--primary-50); }}
+        .idx-cell {{
+            font-family: var(--font-mono);
+            font-size: 13px;
+            color: var(--muted-ink);
+            width: 48px;
+        }}
+        .spec-cell {{ font-weight: 600; color: var(--ink); }}
+        .prob-wrap {{
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            min-width: 145px;
+        }}
+        .prob-track {{
+            flex: 1;
+            height: 8px;
+            border-radius: 999px;
+            background-color: var(--surface-muted);
+            overflow: hidden;
+        }}
+        .prob-fill {{
+            height: 100%;
+            border-radius: 999px;
+        }}
+        .prob-wrap.high .prob-fill {{ background-color: var(--success); }}
+        .prob-wrap.med .prob-fill {{ background-color: var(--warning); }}
+        .prob-wrap.low .prob-fill {{ background-color: var(--danger); }}
+        .prob-val {{
+            font-size: 13px;
+            font-weight: 700;
+            width: 40px;
+            text-align: right;
+        }}
+        .prob-wrap.high .prob-val {{ color: var(--success); }}
+        .prob-wrap.med .prob-val {{ color: var(--warning); }}
+        .prob-wrap.low .prob-val {{ color: var(--danger); }}
+        .cohort-list {{ display: flex; gap: 5px; flex-wrap: wrap; }}
+        .year-pill {{
+            font-size: 11px;
+            font-weight: 700;
+            padding: 3px 8px;
+            border-radius: 6px;
+            border: 1px solid transparent;
+        }}
+        .year-pill.y2024 {{
+            background-color: var(--surface-muted);
+            color: var(--muted-ink);
+            border-color: var(--border);
+        }}
+        .year-pill.y2025 {{
+            background-color: var(--primary-50);
+            color: var(--primary-700);
+            border-color: var(--primary-200);
+        }}
+        .year-pill.y2026 {{
+            background-color: var(--success-bg);
+            color: var(--success);
+            border-color: var(--success-border);
+        }}
+        .empty-row {{
+            text-align: center;
+            color: var(--muted-ink);
+            padding: 28px 16px;
+            font-size: 14px;
+        }}
+        .disclaimer-note {{
+            margin-top: 18px;
+            font-size: 12px;
+            color: var(--muted-ink);
+            line-height: 1.55;
+            text-align: left;
+        }}
+
+        @media (max-width: 900px) {{
+            .top3-grid {{ grid-template-columns: 1fr; }}
+            .kpi-strip {{ grid-template-columns: repeat(2, minmax(0, 1fr)); }}
+            .pred-hero-kpis {{ width: 100%; }}
+        }}
+        @media (max-width: 640px) {{
+            .container {{ padding: 16px 14px 24px; border-radius: 12px; }}
+            .pred-hero {{ padding: 20px 18px; }}
+            .pred-hero h1 {{ font-size: 22px; }}
+            .pred-hero-kpis {{ grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }}
+            .hero-kpi {{ padding: 10px 10px; }}
+            .hero-kpi-value {{ font-size: 18px; }}
+            .sim-input, .search-inline {{ width: 100%; min-width: 0; }}
+            .sim-form {{ width: 100%; }}
+        }}
+    </style>
+</head>
+<body>
+    <div class="container">
+        <header class="header">
+            <div class="header-content">
+                <a href="/" style="text-decoration:none;">{cliniq_logo_light}</a>
+                <div class="header-meta">
+                    By <a href="https://t.me/Abdo_Hamdi6" target="_blank" rel="noopener noreferrer">Abdo Hamdy Aly</a>
+                </div>
+            </div>
+            <div class="header-right">
+                <span class="id-pill">ID: {{{{ current_user.student_id }}}}</span>
+                <a href="/logout" class="logout-btn">Sign out</a>
+            </div>
+        </header>
+
+        <nav class="nav-buttons" aria-label="Primary navigation">
+            <a href="/?mode=search" class="nav-btn">My Result</a>
+            <a href="/?mode=distance" class="nav-btn">How Far I Am</a>
+            <a href="/?mode=need" class="nav-btn">How Much I Need</a>
+            <a href="/residency?year=2026" class="nav-btn">Residency Matching</a>
+            <a href="/residency/predict" class="nav-btn active">Residency Predictor</a>
+            {{% if current_user.is_admin %}}
+                <a href="/admin" class="nav-btn admin">Admin Panel</a>
+            {{% endif %}}
+        </nav>
+
+        <section class="pred-hero" aria-label="Predictor overview">
+            <div class="pred-hero-main">
+                <span class="pred-eyebrow">2024–2026 Cohort Engine</span>
+                <h1>Residency Predictor</h1>
+                <p>Estimate match probability across specialties and hospitals using your cumulative rank and combined 2024, 2025, and 2026 placements.</p>
+            </div>
+            <div class="pred-hero-kpis">
+                <div class="hero-kpi">
+                    <div class="hero-kpi-label">Records</div>
+                    <div class="hero-kpi-value tabular">{{{{ pred_dataset_stats.records_count }}}}</div>
+                </div>
+                <div class="hero-kpi">
+                    <div class="hero-kpi-label">Unique Tracks</div>
+                    <div class="hero-kpi-value tabular">{{{{ pred_dataset_stats.pairs_count }}}}</div>
+                </div>
+                <div class="hero-kpi">
+                    <div class="hero-kpi-label">Active Rank</div>
+                    <div class="hero-kpi-value tabular">{{{{ ('#' ~ active_rank) if active_rank else '—' }}}}</div>
+                </div>
+            </div>
+        </section>
+
+        <section class="sim-bar" aria-label="Rank simulator">
+            <div class="sim-identity">
+                {{% if student_name %}}
+                    <h2 class="sim-name" dir="auto">{{{{ student_name }}}}</h2>
+                {{% else %}}
+                    <h2 class="sim-name">Rank Simulation</h2>
+                {{% endif %}}
+                {{% if actual_rank %}}
+                    <span class="rank-badge tabular">Your Rank: #{{{{ actual_rank }}}}</span>
+                {{% endif %}}
+                {{% if is_simulating and active_rank %}}
+                    <span class="rank-badge sim tabular">Simulating Rank #{{{{ active_rank }}}}</span>
+                {{% endif %}}
+            </div>
+            <form class="sim-form" method="GET" action="/residency/predict">
+                {{% if current_user.is_admin %}}
+                    <input class="sim-input admin-id tabular" type="text" name="student_id" value="{{{{ target_student_id or '' }}}}" placeholder="Student ID" aria-label="Student ID">
+                {{% endif %}}
+                <input class="sim-input tabular" type="number" name="sim_rank" min="1" max="5000" value="{{{{ active_rank if is_simulating else '' }}}}" placeholder="Simulate rank (e.g. 25)" aria-label="Simulate rank">
+                <button type="submit" class="btn-sim">Simulate</button>
+                {{% if is_simulating and actual_rank %}}
+                    <a href="/residency/predict{{{{ ('?student_id=' ~ target_student_id) if (current_user.is_admin and target_student_id != current_user.student_id) else '' }}}}" class="btn-reset">Reset to #{{{{ actual_rank }}}}</a>
+                {{% endif %}}
+            </form>
+        </section>
+
+        {{% if error %}}
+            <div class="pred-alert" role="alert">{{{{ error }}}}</div>
+        {{% endif %}}
+
+        {{% if post_preds is not none %}}
+            {{% if summary_top3 %}}
+                <div class="section-heading">
+                    <h2>Top Balanced With-Post Picks</h2>
+                    <span>Ranked by combining match probability and historical competitiveness</span>
+                </div>
+                <div class="top3-grid">
+                    {{% for p in summary_top3 %}}
+                        {{% set pc = 'high' if p.probability >= 60 else ('med' if p.probability >= 30 else 'low') %}}
+                        <div class="top3-card">
+                            <div class="top3-card-top">
+                                <span class="top3-rank-idx tabular">PICK #{{{{ loop.index }}}}</span>
+                                <span class="prob-pill {{{{ pc }}}} tabular">{{{{ p.probability }}}}%</span>
+                            </div>
+                            <div class="top3-spec" dir="auto">{{{{ p.specialty }}}}</div>
+                            <div class="top3-hosp" dir="auto">{{{{ p.hospital }}}}</div>
+                            <div class="top3-meta">
+                                <span>Historical Rank</span>
+                                <strong class="tabular">{{{{ p.min_rank }}}} – {{{{ p.max_rank }}}}</strong>
+                            </div>
+                        </div>
+                    {{% endfor %}}
+                </div>
+            {{% endif %}}
+
+            <div class="kpi-strip">
+                <div class="kpi-tile">
+                    <div class="kpi-label">Evaluated Rank</div>
+                    <div class="kpi-val tabular">#{{{{ active_rank }}}}</div>
+                </div>
+                <div class="kpi-tile neutral">
+                    <div class="kpi-label">With Post Tracks</div>
+                    <div class="kpi-val tabular">{{{{ post_preds|length }}}}</div>
+                </div>
+                <div class="kpi-tile neutral">
+                    <div class="kpi-label">Without Post Tracks</div>
+                    <div class="kpi-val tabular">{{{{ nopost_preds|length }}}}</div>
+                </div>
+                <div class="kpi-tile good">
+                    <div class="kpi-label">High Chance (60%+)</div>
+                    <div class="kpi-val tabular">{{{{ high_chance_total }}}}</div>
+                </div>
+            </div>
+
+            <div class="tab-strip" role="tablist" aria-label="Post status">
+                <button type="button" class="tab-btn is-active" role="tab" onclick="switchTab('post', this)">
+                    <span>With Post</span>
+                    <span class="tab-count tabular">{{{{ post_preds|length }}}}</span>
+                </button>
+                <button type="button" class="tab-btn" role="tab" onclick="switchTab('nopost', this)">
+                    <span>Without Post</span>
+                    <span class="tab-count tabular">{{{{ nopost_preds|length }}}}</span>
+                </button>
+            </div>
+
+            <div id="pane-post" class="tab-pane is-active">
+                <div class="toolbar-row">
+                    <div class="filter-group">
+                        <button type="button" class="chip-btn is-active" data-filter="all" onclick="setChip('post', 'all', this)">All</button>
+                        <button type="button" class="chip-btn" data-filter="high" onclick="setChip('post', 'high', this)">&gt;= 60% Chance</button>
+                        <button type="button" class="chip-btn" data-filter="2024" onclick="setChip('post', '2024', this)">2024</button>
+                        <button type="button" class="chip-btn" data-filter="2025" onclick="setChip('post', '2025', this)">2025</button>
+                        <button type="button" class="chip-btn" data-filter="2026" onclick="setChip('post', '2026', this)">2026</button>
+                    </div>
+                    <input class="search-inline" id="post-search" oninput="applyFilters('post')" placeholder="Filter specialty or hospital..." aria-label="Filter with-post specialties">
+                </div>
+                <div class="table-wrap">
+                    <table id="tbl-post" class="pred-table">
+                        <thead>
+                            <tr>
+                                <th>#</th>
+                                <th>Specialty</th>
+                                <th>Hospital</th>
+                                <th>Match Chance</th>
+                                <th>Historical Rank Range</th>
+                                <th>Cohorts</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            {{% for p in post_preds %}}
+                                {{% set pc = 'high' if p.probability >= 60 else ('med' if p.probability >= 30 else 'low') %}}
+                                <tr data-prob="{{{{ p.probability }}}}" data-spec="{{{{ p.specialty }}}} {{{{ p.hospital }}}}" data-yrs="{{{{ p.years|join(',') }}}}">
+                                    <td class="idx-cell tabular">{{{{ loop.index }}}}</td>
+                                    <td class="spec-cell" dir="auto">{{{{ p.specialty }}}}</td>
+                                    <td dir="auto">{{{{ p.hospital }}}}</td>
+                                    <td>
+                                        <div class="prob-wrap {{{{ pc }}}}">
+                                            <div class="prob-track"><div class="prob-fill" style="width: {{{{ p.probability }}}}%"></div></div>
+                                            <span class="prob-val tabular">{{{{ p.probability }}}}%</span>
+                                        </div>
+                                    </td>
+                                    <td class="tabular">{{{{ p.min_rank }}}} – {{{{ p.max_rank }}}}</td>
+                                    <td>
+                                        <div class="cohort-list">
+                                            {{% for y in p.years %}}
+                                                <span class="year-pill y{{{{ y }}}}">{{{{ y }}}}</span>
+                                            {{% endfor %}}
+                                        </div>
+                                    </td>
+                                </tr>
+                            {{% else %}}
+                                <tr><td colspan="6" class="empty-row">No with-post tracks found.</td></tr>
+                            {{% endfor %}}
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+
+            <div id="pane-nopost" class="tab-pane">
+                <div class="toolbar-row">
+                    <div class="filter-group">
+                        <button type="button" class="chip-btn is-active" data-filter="all" onclick="setChip('nopost', 'all', this)">All</button>
+                        <button type="button" class="chip-btn" data-filter="high" onclick="setChip('nopost', 'high', this)">&gt;= 60% Chance</button>
+                        <button type="button" class="chip-btn" data-filter="2024" onclick="setChip('nopost', '2024', this)">2024</button>
+                        <button type="button" class="chip-btn" data-filter="2025" onclick="setChip('nopost', '2025', this)">2025</button>
+                        <button type="button" class="chip-btn" data-filter="2026" onclick="setChip('nopost', '2026', this)">2026</button>
+                    </div>
+                    <input class="search-inline" id="nopost-search" oninput="applyFilters('nopost')" placeholder="Filter specialty or hospital..." aria-label="Filter without-post specialties">
+                </div>
+                <div class="table-wrap">
+                    <table id="tbl-nopost" class="pred-table">
+                        <thead>
+                            <tr>
+                                <th>#</th>
+                                <th>Specialty</th>
+                                <th>Hospital</th>
+                                <th>Match Chance</th>
+                                <th>Historical Rank Range</th>
+                                <th>Cohorts</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            {{% for p in nopost_preds %}}
+                                {{% set pc = 'high' if p.probability >= 60 else ('med' if p.probability >= 30 else 'low') %}}
+                                <tr data-prob="{{{{ p.probability }}}}" data-spec="{{{{ p.specialty }}}} {{{{ p.hospital }}}}" data-yrs="{{{{ p.years|join(',') }}}}">
+                                    <td class="idx-cell tabular">{{{{ loop.index }}}}</td>
+                                    <td class="spec-cell" dir="auto">{{{{ p.specialty }}}}</td>
+                                    <td dir="auto">{{{{ p.hospital }}}}</td>
+                                    <td>
+                                        <div class="prob-wrap {{{{ pc }}}}">
+                                            <div class="prob-track"><div class="prob-fill" style="width: {{{{ p.probability }}}}%"></div></div>
+                                            <span class="prob-val tabular">{{{{ p.probability }}}}%</span>
+                                        </div>
+                                    </td>
+                                    <td class="tabular">{{{{ p.min_rank }}}} – {{{{ p.max_rank }}}}</td>
+                                    <td>
+                                        <div class="cohort-list">
+                                            {{% for y in p.years %}}
+                                                <span class="year-pill y{{{{ y }}}}">{{{{ y }}}}</span>
+                                            {{% endfor %}}
+                                        </div>
+                                    </td>
+                                </tr>
+                            {{% else %}}
+                                <tr><td colspan="6" class="empty-row">No without-post tracks found.</td></tr>
+                            {{% endfor %}}
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+
+            <p class="disclaimer-note">Estimates are modeled from historical 2024, 2025, and 2026 placement rank ranges only and are intended for guidance. Actual cutoffs vary each cohort based on seat counts and applicant preferences.</p>
+        {{% endif %}}
+    </div>
+
+    <script>
+        const activeChip = {{ post: 'all', nopost: 'all' }};
+
+        function switchTab(tab, btn) {{
+            document.querySelectorAll('.tab-pane').forEach(function (p) {{ p.classList.remove('is-active'); }});
+            document.querySelectorAll('.tab-btn').forEach(function (b) {{ b.classList.remove('is-active'); }});
+            document.getElementById('pane-' + tab).classList.add('is-active');
+            btn.classList.add('is-active');
+        }}
+
+        function setChip(tab, filterType, btn) {{
+            activeChip[tab] = filterType;
+            document.querySelectorAll('#pane-' + tab + ' .chip-btn').forEach(function (b) {{ b.classList.remove('is-active'); }});
+            btn.classList.add('is-active');
+            applyFilters(tab);
+        }}
+
+        function applyFilters(tab) {{
+            const chip = activeChip[tab] || 'all';
+            const q = (document.getElementById(tab + '-search').value || '').toLowerCase().trim();
+            document.querySelectorAll('#tbl-' + tab + ' tbody tr[data-prob]').forEach(function (r) {{
+                const prob = parseInt(r.dataset.prob, 10);
+                const yrs = r.dataset.yrs || '';
+                const spec = (r.dataset.spec || '').toLowerCase();
+                let matchChip = true;
+                if (chip === 'high') matchChip = prob >= 60;
+                else if (chip === '2024' || chip === '2025' || chip === '2026') matchChip = yrs.indexOf(chip) !== -1;
+                const matchSearch = !q || spec.indexOf(q) !== -1;
+                r.style.display = (matchChip && matchSearch) ? '' : 'none';
+            }});
+        }}
+    </script>
 </body>
 </html>"""
 
@@ -3838,6 +5113,106 @@ def residency_page():
         no_boast_count=no_boast,
         waiting_count=waiting_count,
         not_taken_count=not_taken_count
+    )
+
+@app.route('/residency/predict', methods=['GET', 'POST'])
+@login_required
+def residency_predict():
+    if not current_user.has_paid and not current_user.is_admin:
+        return redirect(url_for('payment'))
+
+    records = _build_records(residency_24_df, residency_25_df, residency_26_df)
+    valid_records = [r for r in records if r['status'] in ('بوست', 'بدون بوست')]
+    pred_dataset_stats = {
+        'records_count': len(valid_records),
+        'pairs_count': len(set((r['specialty'], r['hospital']) for r in valid_records)),
+        'post_records': sum(1 for r in valid_records if r['is_post']),
+        'nopost_records': sum(1 for r in valid_records if not r['is_post']),
+    }
+
+    target_student_id = str(current_user.student_id).strip()
+    try:
+        target_student_id = str(int(float(target_student_id)))
+    except (ValueError, TypeError):
+        pass
+
+    if current_user.is_admin:
+        req_sid = (request.values.get('student_id') or '').strip()
+        if req_sid:
+            try:
+                target_student_id = str(int(float(req_sid)))
+            except (ValueError, TypeError):
+                target_student_id = req_sid
+
+    student_name = None
+    actual_rank = None
+    error = None
+
+    if not sheet1_df.empty:
+        match = sheet1_df[sheet1_df['ID'] == target_student_id]
+        if not match.empty:
+            student_data = match.iloc[0]
+            name_val = student_data.get('NAME', '')
+            student_name = '' if pd.isna(name_val) else str(name_val).strip()
+            total_rank_val = student_data.get('TOTAL RANK')
+            if total_rank_val is not None and pd.notna(total_rank_val):
+                try:
+                    actual_rank = int(float(total_rank_val))
+                except (ValueError, TypeError):
+                    actual_rank = None
+            if actual_rank is None:
+                total_val = student_data.get('TOTAL')
+                if total_val is not None and pd.notna(total_val):
+                    total_scores = sheet1_df['TOTAL'].dropna()
+                    actual_rank = int((total_scores > total_val).sum()) + 1
+        elif current_user.is_admin and request.values.get('student_id'):
+            error = f'Student ID "{target_student_id}" was not found.'
+
+    sim_rank_raw = (request.values.get('sim_rank') or '').strip()
+    is_simulating = False
+    active_rank = actual_rank
+
+    if sim_rank_raw:
+        try:
+            parsed_sim = int(float(sim_rank_raw))
+            if 1 <= parsed_sim <= 5000:
+                active_rank = parsed_sim
+                is_simulating = True
+            else:
+                error = 'Simulated rank must be between 1 and 5000.'
+        except (ValueError, TypeError):
+            error = 'Please enter a valid positive whole number to simulate a rank.'
+
+    post_preds = None
+    nopost_preds = None
+    summary_top3 = []
+    high_chance_total = 0
+
+    if active_rank is not None:
+        post_preds, nopost_preds = get_residency_predictions(
+            active_rank, residency_24_df, residency_25_df, residency_26_df
+        )
+        summary_top3 = get_summary_top3(post_preds)
+        high_chance_total = (
+            sum(1 for p in post_preds if p['probability'] >= 60)
+            + sum(1 for p in nopost_preds if p['probability'] >= 60)
+        )
+    elif error is None:
+        error = 'Your cumulative rank is not available yet. You can still enter a rank above to simulate probabilities.'
+
+    return render_template_string(
+        predict_template,
+        pred_dataset_stats=pred_dataset_stats,
+        target_student_id=target_student_id,
+        student_name=student_name,
+        actual_rank=actual_rank,
+        active_rank=active_rank,
+        is_simulating=is_simulating,
+        post_preds=post_preds,
+        nopost_preds=nopost_preds,
+        summary_top3=summary_top3,
+        high_chance_total=high_chance_total,
+        error=error,
     )
 
 @app.route('/residency/download')
