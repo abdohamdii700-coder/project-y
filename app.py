@@ -338,6 +338,7 @@ def _build_revenue_report():
 # 3B. AUTOMATIC AI PAYMENT VERIFICATION (PORTED FROM FAMILY MEDICINE QBANK)
 # ---------------------------------------------------------
 PAYMENT_PRICE_EGP = 80
+PAYMENT_ORIGINAL_PRICE_EGP = 100
 INSTAPAY_LINK = "https://ipn.eg/S/abdohamdi6/instapay/4owLr3"
 INSTAPAY_IPA = "abdohamdi6@instapay"
 INSTAPAY_PHONE = "01120646338"
@@ -1603,6 +1604,7 @@ payment_html = f"""<!doctype html>
         display: flex;
         align-items: center;
         justify-content: space-between;
+        gap: 12px;
         padding: 12px 14px;
         border-radius: 12px;
         background-color: var(--primary-50);
@@ -1611,9 +1613,35 @@ payment_html = f"""<!doctype html>
         font-size: 14px;
         color: var(--primary-800);
     }}
+    .price-meta {{
+        display: flex;
+        flex-direction: column;
+        gap: 2px;
+    }}
+    .price-label {{
+        font-weight: 600;
+        color: var(--primary-800);
+    }}
+    .price-offer {{
+        font-size: 12px;
+        font-weight: 600;
+        color: var(--primary-700);
+    }}
+    .price-values {{
+        display: flex;
+        align-items: baseline;
+        gap: 8px;
+        flex-shrink: 0;
+    }}
+    .price-old {{
+        font-size: 14px;
+        font-weight: 500;
+        color: var(--muted-ink);
+        text-decoration: line-through;
+    }}
     .price-banner strong {{
         font-family: var(--font-display);
-        font-size: 18px;
+        font-size: 19px;
         color: var(--primary-700);
     }}
     .step-section {{
@@ -1822,8 +1850,14 @@ payment_html = f"""<!doctype html>
         <p class="pay-desc">Send a one-time transfer via InstaPay or Vodafone Cash and upload the screenshot for automatic AI activation.</p>
 
         <div class="price-banner">
-            <span>One-time cohort access</span>
-            <strong>{{{{ price_egp }}}} EGP</strong>
+            <div class="price-meta">
+                <span class="price-label">One-time cohort access</span>
+                <span class="price-offer">Limited-time offer</span>
+            </div>
+            <div class="price-values">
+                <del class="price-old">{{{{ original_price_egp }}}} EGP</del>
+                <strong>{{{{ price_egp }}}} EGP</strong>
+            </div>
         </div>
 
         {{% if latest_submission and latest_submission.status in ['pending_review', 'flagged'] %}}
@@ -3153,6 +3187,7 @@ def payment():
     return render_template_string(
         payment_html,
         price_egp=PAYMENT_PRICE_EGP,
+        original_price_egp=PAYMENT_ORIGINAL_PRICE_EGP,
         instapay_link=INSTAPAY_LINK,
         vfcash_link=VFCASH_LINK,
         vfcash_number=VFCASH_NUMBER,
